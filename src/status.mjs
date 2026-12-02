@@ -69,7 +69,7 @@ export function computeGlobal(home, nowMs) {
   const sessions = liveSessions(home, nowMs);
   const day = sumDay(home, today);
   const usd = sumSpend(home, today, { virtual: false });
-  const errors = errorsToday(home, today);
+  const errors = errorsToday(home, today) + day.failedPings;
   const lanes = {};
   for (const s of sessions) {
     const e = laneEntry(s);
@@ -94,8 +94,9 @@ export function computeGlobal(home, nowMs) {
     detail: {
       mode,
       sessions: { count, idle, warming },
-      today: { episodes: day.episodes, humanReturns: day.humanReturns, wouldWarm: day.wouldWarm, pings: day.pings, usd },
+      today: { episodes: day.episodes, humanReturns: day.humanReturns, wouldWarm: day.wouldWarm, pings: day.pings, failedPings: day.failedPings, usd },
       errorsToday: errors,
+      failureStreak: day.failureStreak,
       lanes,
     },
   };

@@ -15,6 +15,29 @@ import { createWarmer } from "../src/warm.mjs";
 const NOW = 1_800_000_000_000;
 const ROOT = "C:/bun/node_modules/@code-yeongyu/senpi";
 
+test("findSenpiRoot prefers the runtime snapshot this process claimed for the same install", () => {
+  const INSTALL = "C:/g/node_modules/@code-yeongyu/senpi";
+  const AGENT = "C:/a";
+  const files = new Set([
+    `${INSTALL}/dist/core/extensions/builtin/anthropic-subscription/options.js`,
+    `${AGENT}/runtime/b1/claims/42`, `${AGENT}/runtime/b1/dist/core/extensions/builtin/anthropic-subscription/options.js`,
+    `${AGENT}/runtime/b2/claims/7`, `${AGENT}/runtime/b2/dist/core/extensions/builtin/anthropic-subscription/options.js`,
+  ]);
+  const exists = (p) => files.has(String(p).replace(/\\/g, "/"));
+  const markers = { b1: { installPackageDir: INSTALL }, b2: { installPackageDir: INSTALL } };
+  const deps = {
+    argv: ["bun", `${INSTALL}/dist/bundle/cli.js`], env: { OMO_CODING_AGENT_DIR: AGENT }, exists,
+    listDir: () => ["b1", "b2"],
+    readText: (p) => JSON.stringify(markers[String(p).replace(/\\/g, "/").split("/").at(-2)]),
+  };
+  assert.equal(findSenpiRoot({ ...deps, pid: 42 }).replace(/\\/g, "/"), `${AGENT}/runtime/b1`);
+  assert.equal(findSenpiRoot({ ...deps, pid: 7 }).replace(/\\/g, "/"), `${AGENT}/runtime/b2`);
+  assert.equal(findSenpiRoot({ ...deps, pid: 99 }), INSTALL);
+  markers.b1 = { installPackageDir: "C:/other/senpi" };
+  assert.equal(findSenpiRoot({ ...deps, pid: 42 }), INSTALL);
+  assert.equal(findSenpiRoot({ ...deps, pid: 42, listDir: () => { throw new Error("ENOENT"); } }), INSTALL);
+});
+
 test("findSenpiRoot takes the senpi package the CLI was started from, or the override", () => {
   const exists = (p) => p.replace(/\\/g, "/").startsWith(ROOT);
   assert.equal(findSenpiRoot({ argv: ["bun", `${ROOT}/dist/bundle/cli.js`, "--resume"], env: {}, exists }), ROOT);
@@ -82,10 +105,18 @@ test("claudeAuthEnv: ambient keeps the host login, config-dir is not supported",
   );
 });
 
+// Stand-in for senpi's configFingerprint: the system prompt and the tools/auth lane/account go into the two hashes.
+const fakeFingerprint = (options, context, authLane, accountName) => ({
+  systemPromptHash: `sp:${JSON.stringify(context.systemPrompt)}`,
+  toolsetHash: `ts:${JSON.stringify([options.tools, context.tools, authLane, accountName])}`,
+});
+const GOOD_HASHES = fakeFingerprint({ tools: ["Read"] }, { systemPrompt: "s", tools: [] }, "oauth-slots", "default");
+
 // Fake of the running senpi's anthropic-subscription modules, recording the query it is asked to run.
-function fakeSenpi({ binding = { sdkSessionId: "sdk-1", accountName: "default", modelId: "claude-opus-5-5" }, result } = {}) {
+function fakeSenpi({ binding = { sdkSessionId: "sdk-1", accountName: "default", modelId: "claude-opus-5-5", ...GOOD_HASHES }, result } = {}) {
   const queries = [];
   const modules = {
+    sync: { configFingerprint: fakeFingerprint },
     config: { getAgentDir: () => "unused" },
     bindingStore: { readStoredBinding: async (file) => (file === "/s/session.jsonl" ? binding : undefined) },
     boundary: {
@@ -118,11 +149,12 @@ function fakeSenpi({ binding = { sdkSessionId: "sdk-1", accountName: "default", 
   return { queries, load: async () => modules };
 }
 
-function claudeCtx({ status = "ready", modelId = "claude-opus-5-5", file = "/s/session.jsonl" } = {}) {
+function claudeCtx({ status = "ready", modelId = "claude-opus-5-5", file = "/s/session.jsonl", systemPrompt = "s" } = {}) {
   return {
+    cwd: process.env.TEMP,
     sessionManager: { getSessionFile: () => file },
     getPromptCachePrefixRequest: async () => (status === "ready"
-      ? { status, request: { model: { id: modelId }, context: { systemPrompt: "s", tools: [], messages: [] }, options: { reasoning: "medium" } } }
+      ? { status, request: { model: { id: modelId }, context: { systemPrompt, tools: [], messages: [] }, options: { reasoning: "medium" } } }
       : { status, reason: "preview handler not preview-safe" }),
   };
 }
@@ -159,10 +191,85 @@ test("claude fork ping refuses without a binding, a ready prefix, or the bound m
   );
 });
 
+const claudePinger = (senpi) => createClaudeForkPinger({ senpiRoot: ROOT, load: senpi.load, env: {}, now: () => NOW, readAuth: accounts(NOW + 3_600_000) });
+
+test("claude fork ping never forks when the prefix fingerprint differs from the binding's", async () => {
+  for (const binding of [{ systemPromptHash: "sp:other" }, { toolsetHash: "ts:other" }]) {
+    const senpi = fakeSenpi({ binding: { sdkSessionId: "sdk-1", accountName: "default", modelId: "claude-opus-5-5", ...GOOD_HASHES, ...binding } });
+    await assert.rejects(claudePinger(senpi).ping({ ctx: claudeCtx() }), (e) => e.name === "PrefixMismatchError");
+    assert.equal(senpi.queries.length, 0);
+  }
+  const changed = fakeSenpi();
+  await assert.rejects(claudePinger(changed).ping({ ctx: claudeCtx({ systemPrompt: "s2" }) }), (e) => e.name === "PrefixMismatchError");
+  assert.equal(changed.queries.length, 0);
+});
+
+test("claude probe answers before any ping: no binding, unsafe preview, changed fingerprint, or go ahead", async () => {
+  const probe = (senpi, ctx) => claudePinger(senpi).probe({ ctx });
+  const none = fakeSenpi({ binding: null });
+  assert.deepEqual(await probe(none, claudeCtx()), { reason: "no_sdk_binding", detail: "no Claude SDK session binding" });
+  assert.equal((await probe(fakeSenpi(), claudeCtx({ file: null }))).reason, "no_sdk_binding");
+  const skipped = fakeSenpi();
+  assert.deepEqual(await probe(skipped, claudeCtx({ status: "skipped" })), { reason: "prefix_unsafe", detail: "prompt prefix preview handler not preview-safe" });
+  assert.equal((await probe(fakeSenpi(), claudeCtx({ systemPrompt: "s2" }))).reason, "prefix_mismatch");
+  assert.equal((await probe(fakeSenpi({ binding: { sdkSessionId: "x", accountName: "default", modelId: "claude-opus-5-5", ...GOOD_HASHES, toolsetHash: "ts:other" } }), claudeCtx())).reason, "prefix_mismatch");
+  assert.equal((await probe(fakeSenpi(), claudeCtx({ modelId: "claude-sonnet-5" }))).reason, "prefix_mismatch");
+  const good = fakeSenpi();
+  assert.equal(await probe(good, claudeCtx()), null);
+  assert.equal(good.queries.length + none.queries.length + skipped.queries.length, 0, "a probe never sends anything");
+  assert.equal(await createClaudeForkPinger({ senpiRoot: null }).probe({ ctx: claudeCtx() }), null);
+});
+
+test("claude probe leaves an unreadable auth file to the ping", async () => {
+  const pinger = createClaudeForkPinger({ senpiRoot: ROOT, load: fakeSenpi().load, readAuth: () => { throw new Error("ENOENT"); } });
+  assert.equal(await pinger.probe({ ctx: claudeCtx() }), null);
+});
+
 test("claude fork ping turns an SDK error result into a thrown error", async () => {
   const senpi = fakeSenpi({ result: { type: "result", is_error: true, result: "rate limited" } });
   const pinger = createClaudeForkPinger({ senpiRoot: ROOT, load: senpi.load, env: {}, now: () => NOW, readAuth: accounts(NOW + 3_600_000) });
   await assert.rejects(pinger.ping({ ctx: claudeCtx() }), /rate limited/);
+});
+
+// senpi 2026.10.31-1+: a Claude account signed in through the Claude CLI has no token in auth.json, only its own config dir.
+const DIR_ID = "0123456789abcdef0123456789abcdef";
+const cliAccounts = (extra = {}) => () => ({ "anthropic-subscription": { accounts: [{ name: "default", source: "login", store: "claude-cli", dirId: DIR_ID, ...extra }] } });
+const cliEnv = (dirId, env) => ({ ...stripManaged(env), CLAUDE_CONFIG_DIR: `C:/a/anthropic-subscription-claude/${dirId}` });
+
+test("claudeAuthEnv runs a Claude CLI-store account on its own config dir without a token", () => {
+  const out = claudeAuthEnv({
+    settings: { tokenInjection: "oauth-slots" }, accountName: "default", env: { PATH: "p", CLAUDE_CODE_OAUTH_TOKEN: "old" },
+    now: () => NOW, readAuth: cliAccounts(), stripManaged, claudeCliEnv: cliEnv,
+  });
+  assert.deepEqual(out, { lane: "claude-cli", env: { PATH: "p", CLAUDE_CONFIG_DIR: `C:/a/anthropic-subscription-claude/${DIR_ID}` } });
+  assert.throws(
+    () => claudeAuthEnv({ settings: {}, accountName: "default", env: {}, now: () => NOW, readAuth: cliAccounts({ signInRequired: "legacy_sign_in_retired" }), stripManaged, claudeCliEnv: cliEnv }),
+    (e) => e.kind === "auth",
+  );
+  assert.throws(
+    () => claudeAuthEnv({ settings: {}, accountName: "default", env: {}, now: () => NOW, readAuth: cliAccounts(), stripManaged }),
+    (e) => e.kind === "unsupported",
+  );
+});
+
+test("claude fork ping of a Claude CLI-store account matches the binding senpi stored on the claude-cli lane", async () => {
+  const binding = { sdkSessionId: "sdk-1", accountName: "default", modelId: "claude-opus-5-5", ...fakeFingerprint({ tools: ["Read"] }, { systemPrompt: "s", tools: [] }, "claude-cli", "default") };
+  const senpi = fakeSenpi({ binding });
+  const load = async () => {
+    const modules = await senpi.load();
+    return {
+      ...modules,
+      config: { getAgentDir: () => "C:/a" },
+      cliDir: { accountDirFor: (agentDir, dirId) => `${agentDir}/anthropic-subscription-claude/${dirId}` },
+      cliEnv: { buildClaudeCliEnvironment: (env, { configDir }) => ({ ...stripManaged(env), CLAUDE_CONFIG_DIR: configDir }) },
+    };
+  };
+  const pinger = createClaudeForkPinger({ senpiRoot: ROOT, load, env: { PATH: "p", CLAUDE_CODE_OAUTH_TOKEN: "old" }, now: () => NOW, readAuth: cliAccounts() });
+  assert.equal(await pinger.probe({ ctx: claudeCtx() }), null);
+  await pinger.ping({ ctx: claudeCtx() });
+  const { options } = senpi.queries[0];
+  assert.equal(options.authLane, "claude-cli");
+  assert.deepEqual(options.env, { PATH: "p", CLAUDE_CONFIG_DIR: `C:/a/anthropic-subscription-claude/${DIR_ID}`, CLAUDE_CODE_TOTAL_TOKENS_REMINDER: "off" });
 });
 
 function fakeCodexApi(final) {
@@ -218,4 +325,30 @@ test("warmer routes subscription paths to their pingers and classifies the outco
   assert.equal(w.available("claude-sdk-fork"), false);
   assert.equal(w.available("codex-sse"), true);
   assert.equal(w.available("warmPromptCache"), false);
+});
+
+// CI pins the last unbundled engine: use its actual options builder with a fake SDK boundary.
+test("installed engine accepts the session cwd in probe and non-persisted fork; no provider is called", async () => {
+  const { join, resolve } = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const { homedir } = await import("node:os");
+  const root = process.env.OMO_KEEPWARM_SENPI_ROOT ?? join(homedir(), ".bun/install/global/node_modules/@code-yeongyu/senpi");
+  const real = await import(pathToFileURL(join(root,"dist/core/extensions/builtin/anthropic-subscription/options.js")).href);
+  const fake = fakeSenpi();
+  const modules = await fake.load();
+  modules.options = real;
+  modules.sync.configFingerprint = () => GOOD_HASHES;
+  const ctx = claudeCtx();
+  ctx.cwd = resolve(process.env.TEMP, "session-project");
+  const settingsCwds = [];
+  modules.settings.loadAnthropicSubscriptionProviderSettingsFromDisk = (cwd) => (settingsCwds.push(cwd), {});
+  const p = claudePinger(fake);
+  assert.equal(await p.probe({ctx}), null);
+  await p.ping({ctx});
+  assert.deepEqual(settingsCwds, [ctx.cwd, ctx.cwd]);
+  assert.equal(fake.queries[0].options.cwd, ctx.cwd);
+  assert.equal(fake.queries[0].options.persistSession, false);
+  ctx.cwd = "relative";
+  await assert.rejects(p.ping({ctx}), /absolute session cwd/i);
+  assert.equal(fake.queries.length, 1);
 });

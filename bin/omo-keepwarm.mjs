@@ -4,16 +4,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const COMMANDS = [
-  "install",
-  "update",
-  "uninstall",
-  "doctor",
   "status",
   "report",
   "calibrate",
   "expiry",
   "habit",
-  "render-stub",
 ];
 
 const here = dirname(fileURLToPath(import.meta.url));

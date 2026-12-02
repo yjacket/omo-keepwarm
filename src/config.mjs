@@ -10,11 +10,16 @@ export const DEFAULTS = {
   expiry: {},
   habit: "auto",
   lanes: {},
+  backstop: "on",
+  maxHoldMinutes: 360,
 };
 
 export const DEFAULT_HABIT = { p: 0.81, mMin: 10.5, t90Min: 140, source: "default" };
 
 const MODES = new Set(["off", "shadow", "on"]);
+const BACKSTOPS = new Set(["on", "off"]);
+const MAX_HOLD_MIN = 30;
+const MAX_HOLD_MAX = 1440;
 const MIN_HUMAN_RETURNS = 30;
 const MAX_BEHAVIOR_AGE_MS = 28 * 24 * 60 * 60 * 1000;
 
@@ -45,6 +50,22 @@ function validate(raw) {
   else if (typeof raw.mode !== "string" || !MODES.has(raw.mode)) {
     invalid.push("mode");
     config.mode = DEFAULTS.mode;
+  }
+
+  if (!("backstop" in raw)) config.backstop = DEFAULTS.backstop;
+  else if (typeof raw.backstop !== "string" || !BACKSTOPS.has(raw.backstop)) {
+    invalid.push("backstop");
+    config.backstop = DEFAULTS.backstop;
+  }
+
+  if (!("maxHoldMinutes" in raw)) config.maxHoldMinutes = DEFAULTS.maxHoldMinutes;
+  else if (
+    !Number.isInteger(raw.maxHoldMinutes)
+    || raw.maxHoldMinutes < MAX_HOLD_MIN
+    || raw.maxHoldMinutes > MAX_HOLD_MAX
+  ) {
+    invalid.push("maxHoldMinutes");
+    config.maxHoldMinutes = DEFAULTS.maxHoldMinutes;
   }
 
   for (const key of ["maxUsdPerEpisode", "maxUsdPerDay"]) {
@@ -82,7 +103,13 @@ function validate(raw) {
     if (!isObj(raw.lanes)) invalid.push("lanes");
     else {
       for (const [lane, val] of Object.entries(raw.lanes)) {
-        if (isObj(val)) config.lanes[lane] = val;
+        if (isObj(val)) {
+          config.lanes[lane] = { ...val };
+          if ("mode" in val && !MODES.has(val.mode)) {
+            invalid.push(`lanes.${lane}.mode`);
+            config.lanes[lane].mode = "off";
+          }
+        }
         else invalid.push(`lanes.${lane}`);
       }
     }
@@ -159,6 +186,10 @@ export function createConfigSource({ home, now = Date.now, statEveryMs = 5000 } 
       }
       return observedHabit() ?? { ...DEFAULT_HABIT };
     },
+    autoHabit() {
+      refresh();
+      return observedHabit() ?? { ...DEFAULT_HABIT };
+    },
     invalid() {
       refresh();
       return [...invalidList];
@@ -171,17 +202,31 @@ export function createConfigSource({ home, now = Date.now, statEveryMs = 5000 } 
   };
 }
 
-// mutator receives a copy of the current config (unknown keys included) and may mutate it
-// or return a replacement. The result is validated and written atomically.
+// The mutator gets a copy of the raw file object (unknown keys and pre-existing invalid fields kept)
+// and may mutate it or return a replacement. Only keys it newly makes invalid are refused; the object
+// is written as is. A missing file starts from DEFAULTS with mode "off".
 export function updateConfig(home, mutator) {
   const file = layout(home).config;
-  const raw = readJsonSafe(file);
-  const base = isObj(raw) ? validate(raw).config : cloneDefaults();
-  const draft = structuredClone(base);
-  const next = mutator(draft) ?? draft;
-  const { config } = validate(next);
-  atomicWriteJson(file, config);
-  return config;
+  let exists = true;
+  try {
+    statSync(file);
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw new Error("keepwarm config unreadable: " + file);
+    exists = false;
+  }
+  let raw;
+  if (exists) {
+    raw = readJsonSafe(file);
+    if (!isObj(raw)) throw new Error("keepwarm config unreadable: " + file);
+  }
+  const before = exists ? validate(raw).invalid : [];
+  const base = exists ? structuredClone(raw) : { ...cloneDefaults(), mode: "off" };
+  const next = mutator(base) ?? base;
+  if (!exists || !("v" in raw)) next.v = 1;
+  const introduced = validate(next).invalid.filter((k) => !before.includes(k));
+  if (introduced.length) throw new Error("keepwarm config invalid: " + introduced.join(", "));
+  atomicWriteJson(file, next);
+  return validate(next).config;
 }
 
 // Lanes whose TTL (and therefore grid) can come in more than one class keep their expiry

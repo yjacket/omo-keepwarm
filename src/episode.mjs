@@ -15,11 +15,13 @@
 import { readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { learnedRatio } from "./economics.mjs";
 import { GUARD_MS, habitValid, hazard, maxPings, resolveExpiry } from "./policy.mjs";
 import { classifyLane } from "./lanes.mjs";
 import { createProvenance } from "./provenance.mjs";
 import { expirySettingFor } from "./config.mjs";
 import { captureRealPrefix } from "./warm.mjs";
+import { probeWarmPath } from "./subscription-warm.mjs";
 import { readJsonLines } from "./fsx.mjs";
 import { layout } from "./paths.mjs";
 import { MAX_MARKERS } from "./records.mjs";
@@ -99,15 +101,39 @@ function isWakeSourceState(data) {
 }
 
 // deps = { now, setTimeout, clearTimeout, config, recorder, status, ledger, warmer, piAi,
-//          lanesFor?, fingerprint?, home?, version?, onError? }
+//          lanesFor?, fingerprint?, home?, version?, onError?, warmProbe? }
+// warmProbe({ ctx, warmPath, signal }) answers before any ping whether a warm path can work: null when it has no check
+// for that path, else a promise of null (go ahead) or { reason, detail } (not warmable, no ping is sent).
 // recorder and status may be objects or factories (sessionId) => object; factories are called
 // at session_start once the session id is known. home enables episode-id continuity and the
 // restore-failure trace (both read this session's record files). onError receives errors from
 // timer-driven work; without it such errors surface as unhandled rejections. onQuiet() is called when
 // the config gate stops the controller (config file gone or mode off): the extension stops its heartbeat.
+// Per-ping cost that does not grow with the context (the ping's own message and reply, the uncached tail), in tokens
+// priced like a cache write. Measured 2026-10-16: Claude ~100 (4 input, 4 output, a few dozen written); Codex ~600
+// (about 200 uncached input plus ~46 output at 8x the input price).
+export const PING_OVERHEAD_TOKENS = { "claude-subscription": 100, "codex-subscription": 600 };
+const DEFAULT_PING_OVERHEAD_TOKENS = 300;
+
+// A usage-limit park returns at a known time, so warming until then is a plain cost comparison with the context
+// size in it: the pings before the reset (each a cache read plus a fixed overhead) against the cache rewrite the
+// first turn after the reset would otherwise pay. Units are cache-write tokens.
+export function holdVerdict({ lane, tokens, anchorMs, nowMs, untilMs }) {
+  if (!Number.isFinite(untilMs) || untilMs <= nowMs) return { warm: false, why: "no_reset", pings: 0, tokens };
+  if (tokens === null || !(tokens > 0)) return { warm: false, why: "context_unknown", pings: 0, tokens };
+  const start = Number.isFinite(anchorMs) ? anchorMs : nowMs;
+  // Pings fire every interval from the last request; none before the reset means the cache outlives the wait.
+  const pings = Math.max(0, Math.floor((untilMs - start) / (lane.intervalSec * 1000)));
+  if (pings === 0) return { warm: false, why: "cache_outlives_wait", pings, tokens };
+  const cost = pings * (lane.r * tokens + (PING_OVERHEAD_TOKENS[lane.id] ?? DEFAULT_PING_OVERHEAD_TOKENS));
+  const saved = (1 - lane.r) * tokens;
+  return { warm: cost < saved, why: cost < saved ? "worth_it" : "not_worth_it", pings, tokens, cost: Math.round(cost), saved: Math.round(saved) };
+}
+
 export function createController({ pi, deps }) {
   const { now, config, ledger, warmer, piAi } = deps;
   const setTimer = deps.setTimeout;
+  const warmProbe = deps.warmProbe ?? probeWarmPath;
   const clearTimer = deps.clearTimeout;
   const lanesFor = deps.lanesFor ?? ((model) => classifyLane(model, { piAi, overrides: config.get().lanes }));
   const fingerprintOf = deps.fingerprint ?? ((ctx) => defaultFingerprint(ctx, thinking, pi?.getActiveTools?.()));
@@ -143,10 +169,23 @@ export function createController({ pi, deps }) {
   let preclassified = false; // the next agent_start was already classified by its disposition
   let turnStartMs = null;
   let returnUsage = null; // { episode, sinceRealAnchorSec } until the next assistant message_end
+  // Set by keepalive while it holds the session in park-wait: { untilMs: the usage reset, warm: may we warm,
+  // reason: why not when warm is false, verdict: holdVerdict() for this session }.
+  let limitHold = null;
+  // Set by keepalive while a goal waits on a monitor or child work: { sinceMs, verdict: { warm, reason } }.
+  // While the verdict is warm the session keeps its cache warm past the habit expiry, up to maxHoldMinutes.
+  let goalWait = null;
+  let lastStopReason = null; // why warming last stopped in this segment (for the /keepalive screen)
   const wake = new Map();
   let wakeKnown = false;
 
   const active = () => phase !== "DETACHED" && phase !== "INERT";
+
+  function settings() {
+    const cfg = config.get();
+    const lane = ctxRef?.model ? lanesFor(ctxRef.model) : null;
+    return { ...cfg, mode: cfg.lanes?.[lane?.id]?.mode ?? cfg.mode };
+  }
 
   function setPhase(next, reason = null) {
     phase = next;
@@ -157,6 +196,11 @@ export function createController({ pi, deps }) {
     let n = 0;
     for (const source of CHILD_WORK_SOURCES) n += wake.get(source) ?? 0;
     return n;
+  }
+
+  // Child work pauses warming, except while a goal wait is warm: its notification turn is what the wait is for.
+  function childPauses() {
+    return goalWaitWarms() ? 0 : childWork();
   }
 
   // Active wake sources that do not pause warming; recorded by name only (IS-3).
@@ -212,6 +256,7 @@ export function createController({ pi, deps }) {
   }
 
   function publish(save) {
+    deps.onView?.(ctxRef, snapshot());
     if (!status) return;
     const lane = ep?.lane ?? (ctxRef?.model ? lanesFor(ctxRef.model) : null);
     status.update({
@@ -269,8 +314,8 @@ export function createController({ pi, deps }) {
   }
 
   // Anchor and last turn estimated from the persisted history (no provider request seen yet).
-  function estimateFromHistory(ctx) {
-    const messages = ctx?.sessionManager?.buildSessionContext?.()?.messages ?? [];
+  function estimateFromHistory(history) {
+    const messages = history?.messages ?? [];
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i];
       if (m?.role !== "assistant") continue;
@@ -290,13 +335,13 @@ export function createController({ pi, deps }) {
     );
   }
 
-  function activate(ctx, atStart) {
+  function activate(ctx, atStart, history) {
     activated = true;
     recorder = typeof deps.recorder === "function" ? deps.recorder(sessionId) : deps.recorder;
     status = typeof deps.status === "function" ? deps.status(sessionId) : deps.status;
     const scan = scanRecords();
     seq = scan.maxSeq;
-    estimateFromHistory(ctx);
+    estimateFromHistory(history);
     const reload = atStart && startReason === "reload";
     const saved = reload ? status.loadEpisode() : null;
     const restore = restorable(saved);
@@ -363,13 +408,18 @@ export function createController({ pi, deps }) {
   // ---- episodes and segments -------------------------------------------
 
   function openEpisode(ctx, awayStartMs, openedBy) {
-    const cfg = config.get();
+    const cfg = settings();
     mode = cfg.mode;
     const model = ctx.model;
     const lane = lanesFor(model);
     const habit = config.habit();
-    const expiry = resolveExpiry({ lane, habit, setting: expirySettingFor(cfg.expiry, lane) });
-    const E = expiry ? expiry.effectiveMin : 0;
+    const sample = deps.economicSample?.(lane.id);
+    const pricedLane = { ...lane, r: learnedRatio(lane.r, sample) };
+    const expiry = resolveExpiry({ lane: pricedLane, habit, setting: expirySettingFor(cfg.expiry, lane) });
+    if (deps.readPark) setLimitHold(deps.readPark(sessionId));
+    judgeHold(lane, ctx);
+    judgeGoalWait(lane, ctx);
+    const E = goalWaitExpiry(holdExpiry(expiry ? expiry.effectiveMin : 0, awayStartMs), awayStartMs);
     const ivMin = lane.intervalSec / 60;
     seq += 1;
     ep = {
@@ -415,13 +465,86 @@ export function createController({ pi, deps }) {
       mode: cfg.mode,
       warmPath: lane.warmPath,
       verified: lane.verified,
+      limitHoldUntilMs: holdWarms() ? limitHold.untilMs : null,
     });
+    if (goalWait !== null) addMarker("goal_wait_start");
     openSegment("episode_open");
+  }
+
+  // keepalive allows warming and the cost comparison says it pays.
+  function holdWarms() {
+    return limitHold?.warm === true && limitHold.verdict?.warm === true;
+  }
+
+  // Re-judged with the current lane, context and refresh anchor whenever a hold arrives or an episode opens.
+  function judgeHold(lane, ctx) {
+    if (limitHold?.warm !== true || !lane) return;
+    limitHold.verdict = holdVerdict({ lane, tokens: contextTokens(ctx), anchorMs, nowMs: now(), untilMs: limitHold.untilMs });
+  }
+
+  // A park that pays for warming warms until the reset, past the habit's expiry.
+  function holdExpiry(E, awayStartMs) {
+    if (!holdWarms()) return E;
+    return Math.max(0, Math.min(E, config.habit().t90Min, (limitHold.untilMs - awayStartMs) / 60000));
+  }
+
+  // While parked: keepalive forbade warming, or the cost comparison said it does not pay.
+  function holdBlockReason() {
+    if (limitHold === null) return null;
+    if (limitHold.warm !== true) return "limit_no_warm";
+    return limitHold.verdict?.warm === false ? "limit_not_worth" : null;
+  }
+
+  // ---- goal wait ---------------------------------------------------------
+
+  function goalWaitWarms() {
+    return goalWait?.verdict?.warm === true;
+  }
+
+  function goalWaitEndMs() {
+    const m = config.get().maxHoldMinutes;
+    return goalWait.sinceMs + (Number.isInteger(m) && m >= 30 && m <= 1440 ? m : 360) * 60000;
+  }
+
+  // Cost comparison of one ping against the cache rewrite it avoids, plus the gates a ping needs; units are
+  // cache-write tokens, as in holdVerdict.
+  function goalWaitVerdict(lane, ctx) {
+    if (settings().mode !== "on") return { warm: false, reason: "mode_off" };
+    if (!lane || lane.policy !== "decide") return { warm: false, reason: "lane_off" };
+    if (lane.verified !== true) return { warm: false, reason: "unverified" };
+    if (!warmer.available(lane.warmPath)) return { warm: false, reason: "no_warm_path" };
+    const tokens = contextTokens(ctx);
+    if (tokens === null || !(tokens > 0)) return { warm: false, reason: "context_unknown" };
+    const overhead = PING_OVERHEAD_TOKENS[lane.id] ?? DEFAULT_PING_OVERHEAD_TOKENS;
+    if (lane.r * tokens + overhead >= (1 - lane.r) * tokens) return { warm: false, reason: "not_worth_it" };
+    if (now() >= goalWaitEndMs()) return { warm: false, reason: "max_hold" };
+    return { warm: true, reason: null };
+  }
+
+  // Re-judged with the current lane and context whenever the wait starts, an episode opens or a segment opens.
+  function judgeGoalWait(lane, ctx) {
+    if (goalWait !== null) goalWait.verdict = goalWaitVerdict(lane, ctx);
+  }
+
+  // A warm goal wait warms until its max-hold end, past the habit's expiry.
+  function goalWaitExpiry(E, awayStartMs) {
+    if (limitHold || !goalWaitWarms()) return E;
+    return Math.max(E, Math.ceil((goalWaitEndMs() - awayStartMs) / 60000));
+  }
+
+  // The effective expiry for the current wait state (habit, limit hold and goal wait), and the cap that follows.
+  function applyGoalWaitExpiry() {
+    const E = goalWaitExpiry(holdExpiry(ep.expiry ? ep.expiry.effectiveMin : 0, ep.awayStartMs), ep.awayStartMs);
+    if (E === ep.E) return;
+    ep.E = E;
+    ep.maxPings = maxPings(E, ep.ivMin);
   }
 
   // First failing eligibility rule, or null.
   function segmentDisabledReason(ctx) {
     const lane = ep.lane;
+    const held = holdBlockReason();
+    if (held) return held;
     if (lane.policy === "observe") return "lane_off";
     if (lane.policy !== "decide") return "lane_invalid";
     if (!(ep.E > 0)) return "expiry_zero";
@@ -439,6 +562,7 @@ export function createController({ pi, deps }) {
 
   function openSegment(reason, { keepSegmentKeys = false } = {}) {
     invalidate();
+    lastStopReason = null;
     const ctx = ctxRef;
     ep.segment += 1;
     ep.tick = 0;
@@ -446,9 +570,47 @@ export function createController({ pi, deps }) {
     if (!keepSegmentKeys || !ep.seg) {
       ep.seg = { modelKey: modelKeyOf(ctx.model), thinking, fingerprint: lastFingerprint ?? fingerprintOf(ctx) };
     }
+    if (goalWait !== null) {
+      judgeGoalWait(ep.lane, ctx);
+      applyGoalWaitExpiry();
+    }
     const disabledReason = segmentDisabledReason(ctx);
+    const probing = disabledReason === null ? startWarmProbe(ctx, ep.lane) : null;
+    if (probing) {
+      // The segment is declared once the probe answers; any transition meanwhile bumps gen and drops the answer.
+      const g = gen;
+      const epId = ep.id;
+      const segment = ep.segment;
+      setPhase("OBSERVING");
+      publish(false);
+      probing.then((probed) => {
+        if (g !== gen || ep?.id !== epId || ep.segment !== segment) return;
+        declareSegment(reason, probed?.reason ?? null, probed?.detail ?? null);
+      }).catch(reportError);
+      return;
+    }
+    declareSegment(reason, disabledReason);
+  }
+
+  // Real warming on a lane whose path can say "not warmable" up front (Claude: SDK binding, preview-safe prefix,
+  // matching fingerprint). Null when there is nothing to wait for; else a promise of null or { reason, detail }.
+  // A probe that throws counts as no verdict: the ping repeats the same steps and reports the failure typed.
+  function startWarmProbe(ctx, lane) {
+    if (lane.warmPath !== "claude-sdk-fork" || settings().mode !== "on" || lane.verified !== true || !warmer.available(lane.warmPath)) return null;
+    const ac = new AbortController();
+    const pending = warmProbe({ ctx, warmPath: lane.warmPath, signal: ac.signal });
+    if (!pending) return null;
+    pingAbort = ac;
+    return Promise.resolve(pending).catch(() => null).finally(() => {
+      if (pingAbort === ac) pingAbort = null;
+    });
+  }
+
+  function declareSegment(reason, disabledReason, detail = null) {
+    const ctx = ctxRef;
     ep.seg.eligible = disabledReason === null;
     ep.seg.disabledReason = disabledReason;
+    ep.seg.disabledDetail = detail;
     recorder.write("segment_open", {
       episode: ep.id,
       segment: ep.segment,
@@ -458,9 +620,10 @@ export function createController({ pi, deps }) {
       model: ep.seg.modelKey,
       eligible: disabledReason === null,
       disabledReason,
+      disabledDetail: detail,
       otherWakeSources: otherWakeSources(),
     });
-    if (childWork() > 0) setPhase("PAUSED", "child_work");
+    if (childPauses() > 0) setPhase("PAUSED", "child_work");
     else if (disabledReason !== null) setPhase("OBSERVING");
     else if (!canOpen(ctx)) setPhase("PAUSED", "held");
     else schedule(anchorMs + ep.lane.intervalSec * 1000);
@@ -489,6 +652,8 @@ export function createController({ pi, deps }) {
   // The phase leaves ARMED/PINGING before anything is written, so a failing write cannot leave a stuck phase.
   function warmStop(reason) {
     invalidate();
+    lastStopReason = reason;
+    if (goalWaitWarms()) goalWait.verdict = { warm: false, reason: reason === "max_hold" ? "max_hold" : "warm_stopped" };
     setPhase("OBSERVING");
     recorder.write("warm_stop", { episode: ep.id, segment: ep.segment, reason });
     publish(true);
@@ -527,7 +692,7 @@ export function createController({ pi, deps }) {
       episodes: 1,
       humanReturns: human ? 1 : 0,
       wouldWarm: e.wouldWarm,
-      pings: e.pings,
+      // Attempts are charged to their actual day at completion, not on close.
       usd: e.costUsd,
     });
     ep = null;
@@ -551,7 +716,7 @@ export function createController({ pi, deps }) {
   function configGate() {
     if (!active()) return false;
     const present = config.exists(true);
-    if (present && config.get().mode !== "off") return false;
+    if (present && settings().mode !== "off") return false;
     invalidate();
     if (present) {
       mode = "off";
@@ -595,12 +760,14 @@ export function createController({ pi, deps }) {
   function pauseReasonAt(ctx) {
     if (!ctx.isIdle()) return "agent_busy";
     if (ctx.hasPendingMessages()) return "pending_messages";
-    if (childWork() > 0) return "child_work_active";
+    if (childPauses() > 0) return "child_work_active";
     if (provenance.pendingInputCount() > 0 || provenance.turnImminent()) return "input_pending";
     return null;
   }
 
   function stopReasonAt(ctx, cfg, real, tokens) {
+    const held = holdBlockReason();
+    if (held) return held;
     if (ctx.isCompacting?.()) return "compacting";
     if (modelKeyOf(ctx.model) !== ep.seg.modelKey) return "model_change";
     if (thinking !== ep.seg.thinking) return "effort_change";
@@ -624,6 +791,8 @@ export function createController({ pi, deps }) {
   async function runTick(g, dueAtMs) {
     if (g !== gen || phase !== "ARMED" || !ep) return;
     if (configGate()) return;
+    if (deps.readPark) setLimitHold(deps.readPark(sessionId));
+    if (g !== gen || phase !== "ARMED") return;
     timer = null;
     nextTickMs = null;
     const ctx = ctxRef;
@@ -654,6 +823,7 @@ export function createController({ pi, deps }) {
 
     if (lateByMs < -CLOCK_SKEW_MS || tAwayMin < 0) return stop("clock_anomaly");
     if (lateByMs > lane.ttlSec * 1000 - lane.intervalSec * 1000 - GUARD_MS) return stop("late_tick");
+    if (goalWaitWarms() && firedAt >= goalWaitEndMs()) return stop("max_hold");
     if (tAwayMin >= ep.E) {
       decide("expire", null);
       ep.expired = true;
@@ -667,7 +837,7 @@ export function createController({ pi, deps }) {
       publish(true);
       return;
     }
-    const cfg = config.get();
+    const cfg = settings();
     mode = cfg.mode;
     const real = cfg.mode === "on" && lane.warmPath !== "none" && lane.verified === true && warmer.available(lane.warmPath);
     const tokens = contextTokens(ctx);
@@ -726,11 +896,13 @@ export function createController({ pi, deps }) {
     const startedAt = now();
     setPhase("PINGING");
     publish(true);
+    const history = await ctx.sessionManager.buildSessionContext();
+    if (g !== gen || ac.signal.aborted) return;
     const res = await warmer.ping({
       pi,
       ctx,
       model: ctx.model,
-      lastMessages: ctx.sessionManager.buildSessionContext().messages,
+      lastMessages: history.messages,
       expectPrefix: lastRealPrefix,
       signal: ac.signal,
       warmPath: lane.warmPath,
@@ -755,6 +927,7 @@ export function createController({ pi, deps }) {
       error: res.ok ? null : res.error,
       stale: !current || aborted,
     });
+    ledger.recordDay({ pings: 1, failedPings: res.ok ? 0 : 1 });
     if (res.ok) {
       ledger.recordSpend({ session: sessionId, episode: epId, usd: res.costUsd, virtual: false });
       if (ep?.id === epId) ep.costUsd += res.costUsd;
@@ -793,12 +966,16 @@ export function createController({ pi, deps }) {
     }
     sessionId = ctx.sessionManager.getSessionId();
     thinking = pi?.getThinkingLevel?.() ?? null;
-    mode = config.get().mode;
+    mode = settings().mode;
     if (mode === "off") {
       setPhase("INERT");
+      deps.onView?.(ctxRef, snapshot());
       return;
     }
-    activate(ctx, true);
+    const g = gen;
+    return Promise.resolve(ctx.sessionManager.buildSessionContext?.()).then((history) => {
+      if (g === gen) activate(ctx, true, history);
+    });
   }
 
   function onSessionShutdown(ev) {
@@ -952,18 +1129,21 @@ export function createController({ pi, deps }) {
     if (ep && phase === "CLASSIFYING") classifyTurn(provenance.resolveUnattributed("agent_end"));
   }
 
-  function onAgentSettled(_ev, ctx) {
+  async function onAgentSettled(_ev, ctx) {
     if (phase === "DETACHED") return;
     ctxRef = ctx ?? ctxRef;
     if (phase === "INERT") {
       if (inertForGood) return;
-      mode = config.get().mode;
+      mode = settings().mode;
       if (mode === "off") return;
-      if (!activated) activate(ctxRef, false);
+      const g = gen;
+      const history = await ctxRef.sessionManager.buildSessionContext?.();
+      if (g !== gen) return;
+      if (!activated) activate(ctxRef, false, history);
       else {
         // Nothing was tracked while inert: re-estimate, never reuse an old prefix.
         lastRealPrefix = null;
-        estimateFromHistory(ctxRef);
+        estimateFromHistory(history);
         setPhase("BUSY");
       }
     }
@@ -972,7 +1152,7 @@ export function createController({ pi, deps }) {
     provenance.noteTurnImminent(null);
     preclassified = false;
     if (!ep) {
-      mode = config.get().mode;
+      mode = settings().mode;
       if (mode === "off") {
         setPhase("INERT");
         publish(false);
@@ -1047,6 +1227,72 @@ export function createController({ pi, deps }) {
     if (ep && phase === "PAUSED" && pauseReason === "child_work" && childWork() === 0) resume("children_drained");
   }
 
+  // keepalive park-wait: warm until the reset (or not at all), then back to the normal expiry when it releases.
+  function setLimitHold(next) {
+    const key = (h) => JSON.stringify(h && { untilMs: h.untilMs, warm: h.warm, reason: h.reason });
+    const prev = limitHold;
+    limitHold = next !== null && typeof next === "object"
+      ? { untilMs: finite(next.untilMs) ? next.untilMs : null, warm: next.warm === true, reason: next.reason ?? null, verdict: null }
+      : null;
+    // The same hold again (every boundary re-sends it) keeps the verdict made when it arrived.
+    if (limitHold && key(prev) === key(limitHold)) limitHold.verdict = prev.verdict;
+    else judgeHold(ep?.lane ?? (ctxRef?.model ? lanesFor(ctxRef.model) : null), ctxRef);
+    if (!active() || !ep) return;
+    if (key(prev) === key(limitHold)) return;
+    const blocked = holdBlockReason();
+    addMarker(limitHold === null ? "limit_release" : blocked ?? "limit_hold");
+    if (blocked) {
+      stopIfWarming(blocked);
+      publish(true);
+      return;
+    }
+    applyGoalWaitExpiry();
+    if (!ep.expired && holdWarms() && phase === "OBSERVING" && canOpen()) {
+      openSegment("limit_hold");
+      return;
+    }
+    publish(true);
+  }
+
+  // keepalive: a goal waits on work that will end in a wake turn. Warm through it (cost permitting) up to
+  // maxHoldMinutes; off returns to today's rules (child work pauses again, the habit expiry applies on the next tick).
+  function setGoalWait(on) {
+    if ((on === true) === (goalWait !== null)) return;
+    if (on !== true) {
+      goalWait = null;
+      if (!active() || !ep) return;
+      addMarker("goal_wait_end");
+      applyGoalWaitExpiry();
+      publish(true);
+      return;
+    }
+    goalWait = { sinceMs: now(), verdict: null };
+    judgeGoalWait(ep?.lane ?? (ctxRef?.model ? lanesFor(ctxRef.model) : null), ctxRef);
+    if (!active() || !ep) return;
+    addMarker("goal_wait_start");
+    if (goalWaitWarms()) {
+      applyGoalWaitExpiry();
+      ep.expired = false;
+      const resumable = phase === "OBSERVING" || (phase === "PAUSED" && pauseReason === "child_work");
+      if (resumable && canOpen()) {
+        openSegment("goal_wait");
+        return;
+      }
+    }
+    publish(true);
+  }
+
+  // null, or the wait as warming sees it now: warm only with a worthwhile verdict and a live eligible segment.
+  function goalWaitState() {
+    if (goalWait === null) return null;
+    const verdict = goalWait.verdict;
+    const live = verdict?.warm === true && ep?.seg?.eligible === true && !ep.seg.disabledReason &&
+      (phase === "ARMED" || phase === "PINGING");
+    if (live) return { sinceMs: goalWait.sinceMs, warm: true, reason: null };
+    const reason = (verdict?.warm === false ? verdict.reason : null) ?? ep?.seg?.disabledReason ?? "pending";
+    return { sinceMs: goalWait.sinceMs, warm: false, reason };
+  }
+
   function onCacheWarmPing() {
     if (!active()) return;
     seenWarmPing = true;
@@ -1074,6 +1320,14 @@ export function createController({ pi, deps }) {
       wakeKnown,
       humanTurnPending,
       mode,
+      limitHold,
+      goalWait: goalWaitState(),
+      lane: ep?.lane?.id ?? null,
+      E: ep?.E ?? null,
+      habit: ep?.habit ?? null,
+      reason: lastStopReason ?? ep?.seg?.disabledReason ?? null,
+      reasonDetail: lastStopReason ? null : ep?.seg?.disabledDetail ?? null,
+      contextTokens: ctxRef ? contextTokens(ctxRef) : null,
     };
   }
 
@@ -1106,6 +1360,8 @@ export function createController({ pi, deps }) {
     onSessionAbort: gated(onSessionAbort),
     onWakeSourceState: gated(onWakeSourceState),
     onCacheWarmPing: gated(onCacheWarmPing),
+    setLimitHold: gated(setLimitHold),
+    setGoalWait: gated(setGoalWait),
     checkConfig: configGate,
     halt,
     snapshot,

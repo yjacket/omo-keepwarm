@@ -2,10 +2,10 @@ import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { createController, wireController, EVENT_METHODS, CHILD_WORK_SOURCES } from "../src/episode.mjs";
+import { createController, holdVerdict, wireController, EVENT_METHODS, CHILD_WORK_SOURCES } from "../src/episode.mjs";
 import { createConfigSource, updateConfig } from "../src/config.mjs";
 import { createRecorder } from "../src/records.mjs";
-import { createStatus } from "../src/status.mjs";
+import { computeGlobal, createStatus } from "../src/status.mjs";
 import { createLedger } from "../src/ledger.mjs";
 import { createWarmer } from "../src/warm.mjs";
 import { atomicWriteJson, readJsonLines, readJsonSafe } from "../src/fsx.mjs";
@@ -69,6 +69,9 @@ function setup(o = {}) {
       home,
       version: "0.1.0+test",
       onError: o.onError,
+      // A fake fork pinger has no SDK binding to probe on the installed host.
+      ...(o.warmer?.claude ? { warmProbe: () => null } : {}),
+      ...(o.deps ?? {}),
     },
   });
   const wired = wireController(pi, controller);
@@ -660,6 +663,10 @@ test("26 provider_error, rate_limit and timeout each stop the segment without re
     const [ping] = h.records("ping");
     assert.equal(ping.ok, false);
     assert.equal(ping.error.kind, kind);
+    const g = computeGlobal(h.home, h.clock.now()).detail;
+    assert.equal(g.today.failedPings, 1);
+    assert.equal(g.errorsToday, 1);
+    assert.equal(g.failureStreak, 1);
     assert.deepEqual(h.stops(), [kind]);
     assert.equal(h.clock.pendingCount(), 0);
     await h.to(20);
@@ -679,6 +686,96 @@ test("27 prefix mismatch stops in onPayload before the network step", async () =
   assert.equal(ping.error.kind, "prefix_mismatch");
   assert.deepEqual(h.stops(), ["prefix_mismatch"]);
   assert.equal(h.clock.pendingCount(), 0);
+});
+
+// Claude subscription lane in real (on) mode with a fake fork pinger and an injected warm probe.
+function claudeWarm(answer) {
+  const pings = [];
+  const probes = [];
+  const claude = {
+    available: () => true,
+    ping: async () => {
+      pings.push(1);
+      return { input: 10, output: 2, cacheRead: 50_000, cacheWrite: 0 };
+    },
+  };
+  const warmProbe = ({ warmPath }) => {
+    if (warmPath !== "claude-sdk-fork") return null;
+    probes.push(warmPath);
+    return Promise.resolve(typeof answer === "function" ? answer() : answer);
+  };
+  const h = setup({ config: { mode: "on" }, model: models.claudeSdkOauth, warmer: { claude }, deps: { warmProbe } });
+  return { h, pings, probes };
+}
+
+test("27b a Claude segment the probe calls not warmable is ineligible before any ping, with the typed reason", async () => {
+  const cases = [
+    ["no_sdk_binding", "no Claude SDK session binding"],
+    ["fork_builder_unavailable", "Bundled senpi does not export the Claude fork query options and binding fingerprint builders"],
+    ["prefix_unsafe", "prompt prefix preview handler not preview-safe"],
+    ["prefix_mismatch", "system prompt differs from the bound SDK session"],
+  ];
+  for (const [reason, detail] of cases) {
+    const { h, pings, probes } = claudeWarm({ reason, detail });
+    await h.openEpisode();
+    await h.drain();
+    const [seg] = h.records("segment_open");
+    assert.deepEqual([seg.eligible, seg.disabledReason], [false, reason]);
+    assert.equal(probes.length, 1);
+    assert.equal(h.snap().phase, "OBSERVING");
+    assert.equal(h.snap().reason, reason);
+    assert.equal(h.snap().reasonDetail, detail);
+    assert.equal(h.clock.pendingCount(), 0, "no tick is armed");
+    await h.to(120);
+    await h.drain();
+    assert.equal(pings.length, 0);
+    assert.equal(h.records("ping").length, 0);
+  }
+});
+
+test("27c a Claude segment the probe passes arms its tick and pings", async () => {
+  const { h, pings, probes } = claudeWarm(null);
+  await h.openEpisode();
+  await h.drain();
+  const [seg] = h.records("segment_open");
+  assert.deepEqual([seg.eligible, seg.disabledReason], [true, null]);
+  assert.equal(h.snap().phase, "ARMED");
+  await h.to(56);
+  await h.drain();
+  assert.equal(probes.length, 1);
+  assert.equal(pings.length, 1);
+  assert.equal(h.records("ping").length, 1);
+});
+
+test("27d a probe answer that arrives after the segment was left is dropped", async () => {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const { h, pings } = claudeWarm(() => gate);
+  await h.openEpisode();
+  assert.equal(h.snap().phase, "OBSERVING");
+  await h.input("interactive", "started");
+  release({ reason: "no_sdk_binding", detail: "late" });
+  await h.drain();
+  assert.equal(h.records("segment_open").length, 0);
+  assert.equal(pings.length, 0);
+});
+
+test("27e the probe only runs for real Claude warming: shadow mode and other lanes never call it", async () => {
+  const home = tmpHome();
+  atomicWriteJson(layout(home).config, { ...BASE_CONFIG, mode: "shadow" });
+  const probes = [];
+  const h = setup({ home, model: models.claudeSdkOauth, deps: { warmProbe: () => (probes.push(1), null) } });
+  await h.openEpisode();
+  await h.drain();
+  assert.equal(probes.length, 0);
+  assert.equal(h.records("segment_open")[0].eligible, true);
+  const codex = setup({ config: { mode: "on" }, model: models.openaiCodex, deps: { warmProbe: () => (probes.push(1), null) } });
+  await codex.openEpisode();
+  await codex.drain();
+  assert.equal(codex.records("segment_open")[0].disabledReason, null);
+  assert.equal(probes.length, 0, "the Codex path has no probe, its segment opens as before");
 });
 
 test("28 small_context: 19999 tokens disables the segment, 20000 is eligible", async () => {
@@ -1281,6 +1378,15 @@ test("58 an extension-started turn (no input_disposition) settles and the new se
   assert.deepEqual(h.records("decision").map((d) => [d.segment, d.action, d.tAwayMin]), [[2, "would_warm", 5.5]]);
 });
 
+test("session start takes the refresh anchor from asynchronous history", async () => {
+  const h = setup();
+  h.ctx.sessionManager.buildSessionContext = async () => ({ messages: [
+    { role: "assistant", timestamp: START - MIN, stopReason: "stop", usage: USAGE_50K },
+  ] });
+  await h.start();
+  assert.equal(h.snap().realAnchorMs, START - MIN);
+});
+
 test("59 ping messages are the full buildSessionContext history and pass the prefix guard", async () => {
   const history = [
     { role: "user", content: "old-1", timestamp: START - 30 * MIN },
@@ -1289,6 +1395,7 @@ test("59 ping messages are the full buildSessionContext history and pass the pre
     { role: "assistant", content: "old-a2", stopReason: "stop", usage: USAGE_50K, timestamp: START - 19 * MIN },
   ];
   const h = setup({ config: ON_VERIFIED, ctxOpts: { messages: history } });
+  h.ctx.sessionManager.buildSessionContext = async () => ({ messages: h.ctx.state.messages });
   await h.openEpisode();
   await h.to(1);
   await h.input();
@@ -1465,4 +1572,102 @@ test("63 codex subscription on: the last real body goes to the Codex pinger ever
   assert.notEqual(codex.calls[0].payload.input, body.input, "the captured input array is a copy");
   assert.equal(codex.calls[0].model, models.openaiCodex);
   assert.equal(h.snap().nextTickMs, h.at(15) + 15 * MIN);
+});
+
+// ---- keepalive park-wait (setLimitHold) ---------------------------------
+
+test("64 limit hold: a park never extends the economical away horizon", async () => {
+  const codex = fakePinger({ input: 200, output: 5, cacheRead: 11_776, cacheWrite: 0 });
+  const h = setup({ model: models.openaiCodex, config: { mode: "on" }, warmer: { codex } });
+  await h.start();
+  h.controller.setLimitHold({ untilMs: h.at(120), warm: true });
+  await h.humanTurn({ payload: { model: "gpt-5-codex", prompt_cache_key: "sess-1", store: false, input: [] } });
+  const [open] = h.records("episode_open");
+  assert.equal(open.expiry.effectiveMin, 60, "the habit alone would stop at 1h");
+  assert.equal(open.limitHoldUntilMs, h.at(120));
+  for (let m = 15; m <= 120; m += 15) {
+    await h.to(m);
+    await h.drain();
+  }
+  const expected = [];
+  for (let m = 15; m < 60; m += 15) expected.push(["warm", m]);
+  expected.push(["expire", 60]);
+  assert.deepEqual(h.ticks(), expected);
+  assert.equal(codex.calls.length, 3);
+});
+
+test("65 limit hold without warming stops an armed segment and pings nothing", async () => {
+  const claude = fakePinger({ input: 4, output: 4, cacheRead: 50_000, cacheWrite: 0 });
+  const h = setup({ model: models.claudeSdkOauth, config: { mode: "on" }, warmer: { claude } });
+  await h.start();
+  await h.humanTurn({ request: false });
+  assert.equal(h.snap().phase, "ARMED");
+  h.controller.setLimitHold({ untilMs: h.at(120), warm: false });
+  assert.deepEqual(h.stops(), ["limit_no_warm"]);
+  await h.to(60);
+  await h.drain();
+  assert.equal(claude.calls.length, 0);
+  assert.ok(h.records("marker").some((m) => m.kind === "limit_no_warm"));
+});
+
+test("66 limit hold arriving after expiry does not revive the expired budget", async () => {
+  const claude = fakePinger({ input: 4, output: 4, cacheRead: 50_000, cacheWrite: 0 });
+  const h = setup({ model: models.claudeSdkOauth, config: { mode: "on", expiry: { "claude-subscription": 60 } }, warmer: { claude } });
+  await h.start();
+  await h.humanTurn({ request: false });
+  await h.to(55);
+  await h.drain();
+  await h.to(61);
+  await h.drain();
+  assert.deepEqual(h.ticks(), [["warm", 55]], "the 60 min expiry is reached at the next tick");
+  await h.to(110);
+  await h.drain();
+  assert.deepEqual(h.ticks().at(-1), ["expire", 110]);
+  h.controller.setLimitHold({ untilMs: h.at(240), warm: true });
+  assert.equal(h.snap().phase, "OBSERVING");
+  await h.to(165);
+  await h.drain();
+  assert.deepEqual(h.ticks().at(-1), ["expire", 110]);
+});
+
+test("67 holdVerdict compares the pings before the reset with the rewrite they avoid", () => {
+  const claude = { id: "claude-subscription", intervalSec: 3300, r: 0.025 };
+  const codex = { id: "codex-subscription", intervalSec: 900, r: 0.08 };
+  const now = 0;
+  // Claude, 4h wait, 50K context: 4 pings x (1250 + 100) = 5400 < 48750
+  assert.deepEqual(holdVerdict({ lane: claude, tokens: 50_000, anchorMs: 0, nowMs: now, untilMs: 240 * MIN }),
+    { warm: true, why: "worth_it", pings: 4, tokens: 50_000, cost: 5400, saved: 48750 });
+  // Codex, 2h wait: 8 pings x (0.08C + 600) against 0.92C pays only above ~17K tokens
+  assert.equal(holdVerdict({ lane: codex, tokens: 16_000, anchorMs: 0, nowMs: now, untilMs: 120 * MIN }).why, "not_worth_it");
+  assert.equal(holdVerdict({ lane: codex, tokens: 18_000, anchorMs: 0, nowMs: now, untilMs: 120 * MIN }).why, "worth_it");
+  // The reset comes before the first ping: the cache outlives the wait
+  assert.equal(holdVerdict({ lane: claude, tokens: 50_000, anchorMs: 0, nowMs: now, untilMs: 40 * MIN }).why, "cache_outlives_wait");
+  assert.equal(holdVerdict({ lane: claude, tokens: null, anchorMs: 0, nowMs: now, untilMs: 240 * MIN }).why, "context_unknown");
+  assert.equal(holdVerdict({ lane: claude, tokens: 50_000, anchorMs: 0, nowMs: now, untilMs: null }).why, "no_reset");
+});
+
+test("68 limit hold that does not pay (small context, long Codex wait) warms nothing", async () => {
+  const codex = fakePinger({ input: 200, output: 5, cacheRead: 11_776, cacheWrite: 0 });
+  const h = setup({ model: models.openaiCodex, config: { mode: "on", lanes: { "codex-subscription": { minContextTokens: 1000 } } }, warmer: { codex } });
+  await h.start();
+  h.controller.setLimitHold({ untilMs: h.at(120), warm: true });
+  const small = { input: 300, output: 5, cacheRead: 9_000, cacheWrite: 0 };
+  await h.humanTurn({ usage: small, payload: { model: "gpt-5-codex", prompt_cache_key: "sess-1", store: false, input: [] } });
+  const hold = h.snap().limitHold;
+  assert.equal(hold.verdict.why, "not_worth_it");
+  const [segment] = h.records("segment_open");
+  assert.equal(segment.disabledReason, "limit_not_worth");
+  await h.to(60);
+  await h.drain();
+  assert.equal(codex.calls.length, 0);
+});
+
+test("per-lane off and on override global on and off respectively", async () => {
+  for (const [global, laneMode, calls] of [["off", "on", 1], ["on", "off", 0], ["on", "shadow", 0]]) {
+    const codex = fakePinger({input: 100, output: 1, cacheRead: 12000, cacheWrite: 0});
+    const h = setup({model: models.openaiCodex, config: {mode: global, lanes: {"codex-subscription": {mode: laneMode}}}, warmer:{codex}});
+    await h.start(); await h.humanTurn({payload:{model:"gpt-5-codex",prompt_cache_key:"s", input:[]}});
+    await h.to(15); await h.drain(); assert.equal(codex.calls.length, calls);
+    assert.equal(h.records("decision").filter(x=>x.action==="would_warm").length, laneMode === "shadow" ? 1 : 0);
+  }
 });

@@ -2,11 +2,10 @@ import { test, afterEach, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import keepwarm from "../extension/keepwarm.mjs";
+import keepwarm from "../src/runtime.mjs";
 import { BUS_METHODS, EVENT_METHODS } from "../src/episode.mjs";
 import { updateConfig } from "../src/config.mjs";
 import { atomicWriteJson, readJsonLines, readJsonSafe } from "../src/fsx.mjs";
-import { uninstall } from "../src/install.mjs";
 import { layout } from "../src/paths.mjs";
 import { HEARTBEAT_MS } from "../src/policy.mjs";
 import { createFakeClock, createFakeCtx, createFakePi, createFakePiAi, models, tmpHome } from "./helpers/fake-host.mjs";
@@ -167,7 +166,7 @@ test("every host event is registered, before_agent_start with previewSafe, and b
     else assert.equal(r.opts, undefined, `${r.name} carries no options`);
   }
   assert.deepEqual([...h.bus].sort(), Object.keys(BUS_METHODS).sort());
-  assert.equal(h.result, undefined);
+  assert.equal(typeof h.result?.controller?.setLimitHold, "function", "keepalive gets the controller");
 });
 
 test("a worker session registers nothing and writes nothing", async () => {
@@ -349,16 +348,12 @@ test("the heartbeat recomputes _global every HEARTBEAT_MS and not before", async
 
 // ---- purge and mode off (IS-13) ---------------------------------------------
 
+// What the retired installer's `uninstall --purge` did: mode off first, then the whole data folder removed.
 function purgeHome(h) {
-  const agent = tmpHome();
-  const env = {
-    OMO_KEEPWARM_HOME: h.home,
-    OMO_CODING_AGENT_DIR: agent,
-    SENPI_CODING_AGENT_DIR: agent,
-    OMO_HEALTH_HOME: join(agent, "health"),
-  };
-  const res = uninstall({ env, purge: true, force: true });
-  assert.equal(res.purged, true);
+  updateConfig(h.home, (config) => {
+    config.mode = "off";
+  });
+  rmSync(h.home, { recursive: true, force: true });
   assert.equal(existsSync(h.home), false);
 }
 

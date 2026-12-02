@@ -9,7 +9,7 @@ import {
 import { GRIDS } from "../src/lanes.mjs";
 
 const ORACLE_PATH = fileURLToPath(
-  new URL("../research/existing-data-analysis/evidence/out/expiry-table.json", import.meta.url),
+  new URL("./fixtures/expiry-table.json", import.meta.url),
 );
 const oracle = JSON.parse(readFileSync(ORACLE_PATH, "utf8"));
 
