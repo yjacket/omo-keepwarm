@@ -20,10 +20,11 @@ export function sumSpend(home, date, { virtual = false, episode } = {}) {
 }
 
 export function sumDay(home, date) {
-  const out = { episodes: 0, humanReturns: 0, wouldWarm: 0, pings: 0, usd: 0 };
+  const out = { episodes: 0, humanReturns: 0, wouldWarm: 0, pings: 0, failedPings: 0, failureStreak: 0, usd: 0 };
   for (const l of readJsonLines(layout(home).dayFile(date))) {
     if (!l || typeof l !== "object") continue;
-    for (const k of Object.keys(out)) out[k] += num(l[k]);
+    for (const k of Object.keys(out)) if (k !== "failureStreak") out[k] += num(l[k]);
+    if (l.pings === 1 && typeof l.failedPings === "number") out.failureStreak = l.failedPings ? out.failureStreak + 1 : 0;
   }
   return out;
 }
@@ -53,7 +54,7 @@ export function createLedger({ home, now = Date.now }) {
         virtual: Boolean(virtual),
       });
     },
-    recordDay({ episodes = 0, humanReturns = 0, wouldWarm = 0, pings = 0, usd = 0 } = {}) {
+    recordDay({ episodes = 0, humanReturns = 0, wouldWarm = 0, pings = 0, failedPings, usd = 0 } = {}) {
       const ms = now();
       appendJsonLine(L.dayFile(localDate(ms)), {
         v: 1,
@@ -62,6 +63,7 @@ export function createLedger({ home, now = Date.now }) {
         humanReturns: num(humanReturns),
         wouldWarm: num(wouldWarm),
         pings: num(pings),
+        ...(failedPings === undefined ? {} : { failedPings }),
         usd: num(usd),
       });
     },

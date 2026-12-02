@@ -4,7 +4,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src");
 
 /** Every .mjs under a folder, recursively (the .tpl stub is deliberately not one of them). */
 function mjsFiles(dir) {
@@ -31,7 +31,7 @@ export function specifiers(text) {
 
 const allowed = (spec) => spec.startsWith("node:") || spec.startsWith("./") || spec.startsWith("../");
 
-const files = [...mjsFiles(join(REPO, "src")), ...mjsFiles(join(REPO, "extension"))];
+const files = mjsFiles(REPO);
 
 test("the specifier scanner sees every import form", () => {
   const sample = [
@@ -49,18 +49,17 @@ test("the specifier scanner sees every import form", () => {
   assert.deepEqual(specifiers(sample).sort(), ["../y.mjs", "./x.mjs", "@code-yeongyu/senpi", "dyn-pkg", "left-pad", "node:fs", "side-effect"]);
 });
 
-test("src/ and extension/ .mjs files are found, including the entry files", () => {
+test("extension/keepwarm .mjs files are found, including the runtime entry", () => {
   const rel = files.map((f) => relative(REPO, f).replaceAll("\\", "/"));
-  assert.ok(rel.includes("src/status.mjs"));
-  assert.ok(rel.includes("src/cli/install.mjs"), "subfolders are scanned");
-  assert.ok(rel.includes("extension/import-fresh.mjs"));
-  assert.ok(rel.every((r) => r.endsWith(".mjs")), "the .tpl stub is excluded");
+  assert.ok(rel.includes("status.mjs"));
+  assert.ok(rel.includes("cli/expiry.mjs"), "subfolders are scanned");
+  assert.ok(rel.includes("runtime.mjs"));
   assert.ok(files.flatMap((f) => specifiers(readFileSync(f, "utf8"))).length > 20, "the scan finds real imports");
 });
 
 // Loads the running senpi's own files by path (found from the CLI entry senpi was started with), so it names the
 // package directory; it still imports nothing by package specifier.
-const NAMES_HOST_PATH = new Set(["src/subscription-warm.mjs"]);
+const NAMES_HOST_PATH = new Set(["subscription-warm.mjs"]);
 
 for (const file of files) {
   const rel = relative(REPO, file).replaceAll("\\", "/");

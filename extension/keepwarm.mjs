@@ -1,206 +1,84 @@
-// omo-keepwarm runtime entry: mod.default(pi, { piAi, convertToLlm, version }) is called by the stub.
-// Silent by design: no pi.sendMessage / appendEntry / setStatus / notify / ui, no session entries.
-// Every handler runs through safe.wrap, so a throwing handler is logged and never reaches the host.
-import { ensureDir } from "../src/fsx.mjs";
-import { writeFileSync } from "node:fs";
-import { dirname } from "node:path";
-import { maybeAutoCalibrate } from "../src/calibrate.mjs";
-import { createConfigSource } from "../src/config.mjs";
-import { createController, wireController } from "../src/episode.mjs";
-import { createLedger } from "../src/ledger.mjs";
-import { keepwarmHome, layout } from "../src/paths.mjs";
-import { HEARTBEAT_MS } from "../src/policy.mjs";
-import { createRecorder } from "../src/records.mjs";
-import { createSafe } from "../src/safe.mjs";
-import { createStatus } from "../src/status.mjs";
-import { createWarmer } from "../src/warm.mjs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import runtime from "../src/runtime.mjs";
+import { loadHostDeps } from "../src/subscription-warm.mjs";
+import { DEFAULTS, createConfigSource, updateConfig } from "../src/config.mjs";
+import { economics } from "../src/economics.mjs";
+import { keepwarmHome } from "../src/paths.mjs";
+import { computeGlobal } from "../src/status.mjs";
+import { installBackstop } from "../src/backstop.mjs";
 
-const INSTANCES = Symbol.for("omo-keepwarm.instances");
-const STATUS_DEBOUNCE_MS = 1000;
-const CALIBRATE_DELAY_MS = 60_000;
-
-// The one piece of module-level state: sessionId -> token of the instance that owns the session.
-function instanceTable() {
-  return (globalThis[INSTANCES] ??= new Map());
+export function readPark(homeDir, id, now) {
+  if (!id) return null;
+  const blocked = { warm: false, untilMs: null, reason: "policy" };
+  let row;
+  try { row = JSON.parse(readFileSync(join(homeDir, ".omo/keepalive/park-state", encodeURIComponent(id) + ".json"), "utf8")); }
+  catch (e) { return e.code === "ENOENT" ? null : blocked; }
+  if (row?.v !== 1 || row.sessionId !== id) return blocked;
+  if (row.parked === false) return null;
+  if (row.parked !== true || row.allowBackground !== true || !Number.isFinite(row.resetAt) || row.resetAt <= now) return blocked;
+  return { warm: true, untilMs: row.resetAt, reason: null };
 }
 
-export default function omoKeepwarm(pi, deps = {}) {
-  if (pi?.sessionKind === "worker") return;
+function statusText(s) {
+  if (s.mode === "off") return undefined;
+  if (s.reason === "fork_builder_unavailable") return "⚠ 포크";
+  if (s.mode === "shadow") return "◌ 관찰";
+  if (s.phase === "PINGING" || s.phase === "ARMED") return "🔥 대기";
+  return s.reason ? "◌ 멈춤" : "◌ 대기";
+}
 
-  const now = deps.now ?? Date.now;
-  const setTimer = deps.setTimeout ?? globalThis.setTimeout;
-  const clearTimer = deps.clearTimeout ?? globalThis.clearTimeout;
-  const setTick = deps.setInterval ?? globalThis.setInterval;
-  const clearTick = deps.clearInterval ?? globalThis.clearInterval;
-  const home = deps.home ?? keepwarmHome();
-  const L = layout(home);
-  const autoCalibrate = deps.autoCalibrate ?? maybeAutoCalibrate;
-  const token = Symbol("omo-keepwarm.instance");
-
-  let inert = false; // duplicate instance for this session: registers handlers, does nothing
-  let claimedId = null;
-  let statusHandle = null;
-  let heartbeat = null;
-  let calibrateTimer = null;
-  let calibrateDone = false;
-  let markerDone = false;
-  let controller = null;
-
-  const safe = createSafe({ logFile: L.errorLog, now, onDisable: disable });
-
-  function stopHeartbeat() {
-    if (heartbeat !== null) clearTick(heartbeat);
-    heartbeat = null;
-  }
-
-  function startHeartbeat() {
-    stopHeartbeat();
-    heartbeat = setTick(
-      safe.wrap("heartbeat", () => {
-        // A purge or an off switch is noticed here even when no host event arrives; the gate then
-        // abandons the status handle and stops this heartbeat before it can write.
-        controller?.checkConfig();
-        statusHandle?.heartbeat();
-      }),
-      HEARTBEAT_MS,
-    );
-    heartbeat?.unref?.();
-  }
-
-  function releaseToken() {
-    if (claimedId === null) return;
-    const table = instanceTable();
-    if (table.get(claimedId) === token) table.delete(claimedId);
-    claimedId = null;
-  }
-
-  // Pending status write first, then the heartbeat and extension timers, then the instance token.
-  function teardown() {
-    try {
-      statusHandle?.flush();
-    } finally {
-      statusHandle = null;
-      stopHeartbeat();
-      if (calibrateTimer !== null) {
-        clearTimer(calibrateTimer);
-        calibrateTimer = null;
+export function start(pi, deps = {}) {
+  if (pi.sessionKind === "worker" || process.env.OMO_SENPI_TASK_RPC_CHILD || process.env.SENPI_TASK_MEMBER || process.env.SENPI_TASK_MEMBER_TASK_ID) return;
+  const home = deps.home ?? keepwarmHome(), homeDir = deps.homeDir ?? homedir(), now = deps.now ?? Date.now;
+  const config = createConfigSource({home, now});
+  const piAi = deps.piAi ?? {}; let convert = deps.convertToLlm;
+  let cache = null, liveCtx = null, hostReady;
+  const park = id => readPark(homeDir, id, now());
+  const onView = (ctx, snap) => { try { ctx?.ui?.setStatus?.("omo-keepwarm", statusText(snap)); } catch { /* stale UI */ } };
+  const kw = runtime(pi, { ...deps, home, now, config, piAi, readPark: park, onView,
+    convertToLlm: (...args) => { if (!convert) throw new Error("senpi message converter unavailable"); return convert(...args); },
+    economicSample: id => {
+      if (!cache || now() - cache.at >= 3_600_000) cache = { at: now(), lanes: economics(home, now()).lanes };
+      return cache.lanes[id];
+    },
+    prepare: async ctx => {
+      liveCtx = ctx;
+      // mkdir reports creation to exactly one starter. A pre-existing directory with no config is off.
+      const created = mkdirSync(home, {recursive:true});
+      try { if (created !== undefined) writeFileSync(join(home,"config.json"), JSON.stringify({v:1, mode:DEFAULTS.mode}) + "\n", {flag:"wx"}); }
+      catch (e) { if (e.code !== "EEXIST") throw e; }
+      if (!deps.piAi) {
+        hostReady ??= loadHostDeps().then(h => { Object.assign(piAi, h.piAi); convert = h.convertToLlm; });
+        await hostReady;
       }
-      releaseToken();
-    }
-  }
-
-  // safe.onDisable: publish "disabled", stop the controller, then release everything.
-  function disable() {
-    try {
-      if (statusHandle) {
-        statusHandle.update({ self: "disabled" });
-        statusHandle.flush();
-      }
-    } finally {
-      try {
-        controller?.halt();
-      } finally {
-        teardown();
-      }
-    }
-  }
-
-  function writeLoadedMarker() {
-    // No config file (home purged or never installed): the runtime writes nothing anywhere.
-    if (markerDone || !deps.version || !config.exists(true)) return;
-    const file = L.loadedMarker(deps.version);
-    ensureDir(dirname(file));
-    writeFileSync(file, `${new Date(now()).toISOString()}\n`);
-    markerDone = true;
-  }
-
-  function scheduleCalibrate() {
-    if (calibrateDone || calibrateTimer !== null) return;
-    calibrateTimer = setTimer(
-      safe.wrap("autoCalibrate", () => {
-        calibrateTimer = null;
-        calibrateDone = true;
-        // mode off writes nothing (IS-13), not even behavior.json.
-        if (config.get().mode !== "off") autoCalibrate({ home, now });
-      }),
-      CALIBRATE_DELAY_MS,
-    );
-    calibrateTimer?.unref?.();
-  }
-
-  function startSession(fn, ev, ctx) {
-    inert = false;
-    // print / json: the controller goes inert for good; nothing is claimed, written or scheduled.
-    if (ctx?.mode === "print" || ctx?.mode === "json") return fn(ev, ctx);
-    const id = ctx.sessionManager.getSessionId();
-    const table = instanceTable();
-    const holder = table.get(id);
-    if (holder !== undefined && holder !== token) {
-      inert = true;
-      return undefined;
-    }
-    if (claimedId !== null && claimedId !== id) releaseToken();
-    table.set(id, token);
-    claimedId = id;
-    fn(ev, ctx);
-    writeLoadedMarker();
-    scheduleCalibrate();
-    return undefined;
-  }
-
-  // controller handler -> safe handler. session_shutdown tears down after the controller has saved
-  // and closed its status, even when the controller throws.
-  function guard(name, fn) {
-    if (name === "session_start") return safe.wrap(name, (ev, ctx) => startSession(fn, ev, ctx));
-    if (name === "session_shutdown") {
-      return safe.wrap(name, (ev, ctx) => {
-        try {
-          return inert ? undefined : fn(ev, ctx);
-        } finally {
-          teardown();
-        }
-      });
-    }
-    return safe.wrap(name, (ev, ctx) => (inert ? undefined : fn(ev, ctx)));
-  }
-
-  const onError = (err) =>
-    safe.wrap("timer", () => {
-      throw err;
-    })();
-
-  const config = deps.config ?? createConfigSource({ home, now });
-  controller = createController({
-    pi,
-    deps: {
-      now,
-      setTimeout: setTimer,
-      clearTimeout: clearTimer,
-      config,
-      recorder: (sessionId) => createRecorder({ home, sessionId, now }),
-      status: (sessionId) => {
-        statusHandle = createStatus({
-          home,
-          sessionId,
-          now,
-          debounceMs: STATUS_DEBOUNCE_MS,
-          canWrite: () => config.exists(true),
-          setTimeout: setTimer,
-          clearTimeout: clearTimer,
-        });
-        // install's pruneReleases keeps the releases that live sessions report here.
-        statusHandle.update({ keepwarmVersion: deps.version ?? null });
-        startHeartbeat();
-        return statusHandle;
-      },
-      ledger: createLedger({ home, now }),
-      warmer: createWarmer({ piAi: deps.piAi, convertToLlm: deps.convertToLlm, now }),
-      piAi: deps.piAi,
-      home,
-      version: deps.version,
-      onError,
-      onQuiet: stopHeartbeat,
     },
   });
-  wireController(pi, controller, { wrap: guard });
+  if (!kw) return;
+  const currentId = () => liveCtx?.sessionManager?.getSessionId?.();
+  pi.events?.on?.("keepalive:park", e => { if (currentId() && e?.sessionId === currentId() && !kw.isInert()) kw.controller.setLimitHold(park(currentId())); });
+  const backstop = installBackstop(pi, kw, { config, now, sessionId:currentId, homeDir, ...deps });
+  pi.on("session_shutdown", () => { onView(liveCtx, {mode:"off"}); liveCtx=null; });
+  pi.registerCommand("keepwarm", { description:"Show warming economics and configure lanes", argumentHint:"[set mode <on|shadow|off> | set lane <id> <on|shadow|off|inherit>]",
+    handler: (args,ctx) => {
+      const parts=String(args ?? "").trim().split(/\s+/);
+      if (parts[0] && parts[0] !== "status") {
+        const global=parts.length===3 && parts[0]==="set" && parts[1]==="mode";
+        const lane=parts.length===4 && parts[0]==="set" && parts[1]==="lane" && ["claude-subscription","codex-subscription","anthropic-api","openai-api","github-copilot","devin","other"].includes(parts[2]);
+        const val=parts.at(-1);
+        if (!(global || lane) || !["on","off","shadow",...(lane?["inherit"]:[])].includes(val)) { ctx.ui.notify("/keepwarm set mode on|shadow|off · set lane <id> on|shadow|off|inherit","warning"); return; }
+        updateConfig(home,c=>{ if(global)c.mode=val;else {c.lanes??={};const l=c.lanes[parts[2]]??={}; if(val==="inherit")delete l.mode;else l.mode=val;} });
+        config.exists(true); kw.controller.checkConfig();
+      }
+      const s=kw.controller.snapshot(), p=economics(home,now()), g=computeGlobal(home,now());
+      const line=(label,v)=>label+"  사용 "+v.spent+" · 절감 추정 "+v.saved+" · 순 "+(v.net>0?"+":"")+v.net+" · 비용 미상 "+v.unknownCost;
+      const cfg=config.get();
+      const laneModes = Object.entries(cfg.lanes).filter(([,v])=>v.mode).map(([k,v])=>k+": "+v.mode);
+      ctx.ui.notify(["캐시  "+(s.lane ?? "—")+" · 기본 "+cfg.mode+(s.reason?" · "+s.reason:""),...laneModes, ...(backstop.status().tripped ? ["backstop: 중지"] : []),
+        line("오늘",p.today),line("7일",p.week),"오늘 실패 "+p.today.failed+" · 최근 7일 연속 실패 "+p.week.streak+" · 오늘 오류 "+Math.max(p.today.failed,g.detail.errorsToday)].join("\n"),"info");
+    },
+  });
+  return kw;
 }
+export default pi => { start(pi); };

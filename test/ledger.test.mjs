@@ -67,8 +67,8 @@ test("local midnight splits daily totals; episode total spans the boundary", asy
   close(ledger.spendEpisode("s1:1", { virtual: false }), 0.5);
   const files = readdirSync(dirname(layout(home).spendFile("x"))).sort();
   assert.deepEqual(files, ["day-2026-03-09.jsonl", "day-2026-03-10.jsonl", "spend-2026-03-09.jsonl", "spend-2026-03-10.jsonl"]);
-  assert.deepEqual(sumDay(home, "2026-03-09"), { episodes: 1, humanReturns: 1, wouldWarm: 0, pings: 2, usd: 0.4 });
-  assert.deepEqual(sumDay(home, "2026-03-10"), { episodes: 1, humanReturns: 0, wouldWarm: 3, pings: 0, usd: 0.1 });
+  assert.deepEqual(sumDay(home, "2026-03-09"), { failedPings: 0, failureStreak: 0, episodes: 1, humanReturns: 1, wouldWarm: 0, pings: 2, usd: 0.4 });
+  assert.deepEqual(sumDay(home, "2026-03-10"), { failedPings: 0, failureStreak: 0, episodes: 1, humanReturns: 0, wouldWarm: 3, pings: 0, usd: 0.1 });
 });
 
 test("broken lines are ignored", () => {
@@ -82,5 +82,5 @@ test("broken lines are ignored", () => {
   ledger.recordDay({ episodes: 2, humanReturns: 1, wouldWarm: 1, pings: 1, usd: 0.1 });
   appendFileSync(layout(home).dayFile(date), '{"episodes":\n');
   ledger.recordDay({ episodes: 1, humanReturns: 1, wouldWarm: 0, pings: 0, usd: 0 });
-  assert.deepEqual(sumDay(home, date), { episodes: 3, humanReturns: 2, wouldWarm: 1, pings: 1, usd: 0.1 });
+  assert.deepEqual(sumDay(home, date), { failedPings: 0, failureStreak: 0, episodes: 3, humanReturns: 2, wouldWarm: 1, pings: 1, usd: 0.1 });
 });

@@ -20,8 +20,8 @@ const io = () => {
   return { o, io: { stdout: (s) => (o.out += s), stderr: (s) => (o.err += s), env: {}, now: () => 0, cwd: "." } };
 };
 
-test("--help and no args list the 10 commands, exit 0", async () => {
-  assert.equal(COMMANDS.length, 10);
+test("--help and no args list the five data commands, exit 0", async () => {
+  assert.equal(COMMANDS.length, 5);
   for (const argv of [["--help"], []]) {
     const { o, io: i } = io();
     assert.equal(await main(argv, i), 0);
@@ -40,9 +40,9 @@ test("known command without module exits 70 'not implemented'", (t) => {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(join(dir, "bin"));
   copyFileSync(bin, join(dir, "bin", "omo-keepwarm.mjs"));
-  const r = spawnSync(process.execPath, [join(dir, "bin", "omo-keepwarm.mjs"), "install"], { encoding: "utf8" });
+  const r = spawnSync(process.execPath, [join(dir, "bin", "omo-keepwarm.mjs"), "status"], { encoding: "utf8" });
   assert.equal(r.status, 70, r.stderr);
-  assert.match(r.stderr, /install: not implemented/);
+  assert.match(r.stderr, /status: not implemented/);
 });
 
 test("process exit codes via real spawn", () => {

@@ -48,8 +48,8 @@ test("session file shape; _global recomputed when the episode opens", () => {
   assert.deepEqual(g.detail, {
     mode: "shadow",
     sessions: { count: 1, idle: 1, warming: 1 },
-    today: { episodes: 0, humanReturns: 0, wouldWarm: 0, pings: 0, usd: 0 },
-    errorsToday: 0,
+    today: { failedPings: 0, episodes: 0, humanReturns: 0, wouldWarm: 0, pings: 0, usd: 0 },
+    errorsToday: 0, failureStreak: 0,
     lanes: { "anthropic-api": "shadow" },
   });
   // no temp files left behind
@@ -194,7 +194,7 @@ test("text is exact, today sums day ledger and real spend", () => {
   s2.recomputeGlobal();
   const g = global();
   assert.equal(g.text, "keepwarm on · 2 sessions (1 idle) · today 3 episodes, 2 returns, 5 pings, $0.63");
-  assert.deepEqual(g.detail.today, { episodes: 3, humanReturns: 2, wouldWarm: 4, pings: 5, usd: 0.625 });
+  assert.deepEqual(g.detail.today, { failedPings: 0, episodes: 3, humanReturns: 2, wouldWarm: 4, pings: 5, usd: 0.625 });
   assert.deepEqual(g.detail.lanes, { "anthropic-api": "on", "github-copilot": "observe" });
 });
 

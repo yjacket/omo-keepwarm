@@ -63,6 +63,7 @@ test("expiry set validates against the lane grid", async (t) => {
   assert.equal((await call(expiryCli, h, ["set", "claude-subscription", "abc"])).code, 2);
   assert.equal((await call(expiryCli, h, ["set", "codex-subscription:30m", "45m"])).code, 2);
   assert.equal((await call(expiryCli, h, ["set", "claude-subscription"])).code, 2);
+  assert.match((await call(expiryCli, h, ["set", "claude-subscription"])).err, /^usage: omo-keepwarm expiry set/);
   assert.equal(existsSync(layout(h).config), false);
 });
 
@@ -152,6 +153,7 @@ test("habit show, set validation, set, and auto", async (t) => {
     assert.equal(o.code, 2, argv.join(" "));
   }
   assert.equal(existsSync(layout(h).config), false, "invalid input never writes");
+  assert.match((await call(habitCli, h, ["bogus"])).err, /^usage: omo-keepwarm habit/);
 
   const ok = await call(habitCli, h, ["set", "--return-rate", "0.7", "--median", "20m", "--t90", "3h"]);
   assert.equal(ok.code, 0);
@@ -163,6 +165,14 @@ test("habit show, set validation, set, and auto", async (t) => {
   assert.equal(auto.code, 0);
   assert.equal(JSON.parse(readFileSync(layout(h).config, "utf8")).habit, "auto");
   assert.equal(block((await call(expiryCli, h, [])).out, "claude-subscription"), CLAUDE_DEFAULT);
+});
+
+test("habit set keeps unknown habit keys", async (t) => {
+  const h = home(t);
+  atomicWriteJson(layout(h).config, { v: 1, habit: { p: 0.81, medianMinutes: 10.5, t90Minutes: 140, futureKey: 1 } });
+  const ok = await call(habitCli, h, ["set", "--return-rate", "0.7", "--median", "20m", "--t90", "3h"]);
+  assert.equal(ok.code, 0);
+  assert.deepEqual(JSON.parse(readFileSync(layout(h).config, "utf8")).habit, { p: 0.7, medianMinutes: 20, t90Minutes: 180, futureKey: 1 });
 });
 
 test("status: no snapshot", async (t) => {

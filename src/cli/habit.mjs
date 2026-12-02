@@ -1,4 +1,4 @@
-// `omo-keepwarm habit`, `habit set --return-rate <0-1> --median <dur> --t90 <dur>`, `habit auto`.
+// `omo-keepwarm habit`, `omo-keepwarm habit set --return-rate <0-1> --median <dur> --t90 <dur>`, `omo-keepwarm habit auto`.
 import { createConfigSource, updateConfig } from "../config.mjs";
 import { readJsonSafe } from "../fsx.mjs";
 import { keepwarmHome, layout } from "../paths.mjs";
@@ -57,7 +57,7 @@ function set(home, now, args, io) {
     return 2;
   }
   updateConfig(home, (c) => {
-    c.habit = { p, medianMinutes: m, t90Minutes: t90 };
+    c.habit = { ...(c.habit !== null && typeof c.habit === "object" && !Array.isArray(c.habit) ? c.habit : {}), p, medianMinutes: m, t90Minutes: t90 };
   });
   return show(home, now, io);
 }
