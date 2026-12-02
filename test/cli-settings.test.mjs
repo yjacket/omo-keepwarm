@@ -63,7 +63,7 @@ test("expiry set validates against the lane grid", async (t) => {
   assert.equal((await call(expiryCli, h, ["set", "claude-subscription", "abc"])).code, 2);
   assert.equal((await call(expiryCli, h, ["set", "codex-subscription:30m", "45m"])).code, 2);
   assert.equal((await call(expiryCli, h, ["set", "claude-subscription"])).code, 2);
-  assert.match((await call(expiryCli, h, ["set", "claude-subscription"])).err, /^usage: \/keepalive set expiry/);
+  assert.match((await call(expiryCli, h, ["set", "claude-subscription"])).err, /^usage: omo-keepwarm expiry set/);
   assert.equal(existsSync(layout(h).config), false);
 });
 
@@ -153,7 +153,7 @@ test("habit show, set validation, set, and auto", async (t) => {
     assert.equal(o.code, 2, argv.join(" "));
   }
   assert.equal(existsSync(layout(h).config), false, "invalid input never writes");
-  assert.match((await call(habitCli, h, ["bogus"])).err, /^usage: \/keepalive set habit/);
+  assert.match((await call(habitCli, h, ["bogus"])).err, /^usage: omo-keepwarm habit/);
 
   const ok = await call(habitCli, h, ["set", "--return-rate", "0.7", "--median", "20m", "--t90", "3h"]);
   assert.equal(ok.code, 0);

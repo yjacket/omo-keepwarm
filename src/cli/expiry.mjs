@@ -1,4 +1,4 @@
-// `/keepalive set expiry` and `/keepalive set expiry <laneKey> <value>`.
+// `omo-keepwarm expiry` and `omo-keepwarm expiry set <laneKey> <value>`.
 import { createConfigSource, updateConfig, MULTI_CLASS_LANES, expiryKey, expirySettingFor } from "../config.mjs";
 import { classifyLane } from "../lanes.mjs";
 import { keepwarmHome } from "../paths.mjs";
@@ -96,7 +96,7 @@ function show(home, now, io) {
   return 0;
 }
 
-const USAGE = "usage: /keepalive set expiry <lane> <step|auto>\n";
+const USAGE = "usage: omo-keepwarm expiry set <lane> <step|auto>\n";
 
 function set(home, now, args, io) {
   const [key, value] = args;
@@ -140,6 +140,6 @@ export async function run(argv, io) {
   const now = io.now ?? Date.now;
   if (argv.length === 0) return show(home, now, io);
   if (argv[0] === "set") return set(home, now, argv.slice(1), io);
-  io.stderr(`usage: /keepalive set expiry\n${USAGE}`);
+  io.stderr(`usage: omo-keepwarm expiry\n${USAGE}`);
   return 2;
 }
