@@ -225,7 +225,7 @@ export function updateConfig(home, mutator) {
   if (!exists || !("v" in raw)) next.v = 1;
   const introduced = validate(next).invalid.filter((k) => !before.includes(k));
   if (introduced.length) throw new Error("keepwarm config invalid: " + introduced.join(", "));
-  atomicWriteJson(file, next);
+  if (!exists || JSON.stringify(next) !== JSON.stringify(raw)) atomicWriteJson(file, next);
   return validate(next).config;
 }
 

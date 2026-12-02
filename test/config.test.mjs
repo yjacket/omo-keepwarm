@@ -336,3 +336,9 @@ test("autoHabit ignores a manual habit; observed habit is used when fresh", () =
   put(files.behavior, { v: 1, p: 0.6, mMin: 8, t90Min: 90, humanReturns: 40, updatedAt: clock.now() });
   assert.deepEqual(src.autoHabit(), { p: 0.6, mMin: 8, t90Min: 90, source: "observed" });
 });
+
+test("writing an unchanged mode preserves bytes and mtime",()=>{
+ const {home,files,put}=setup(), content='{ "v": 1, "mode": "off", "extra": 42 }';
+ put(files.config,content);utimesSync(files.config,1000,1000);updateConfig(home,c=>{c.mode="off"});
+ assert.equal(fs.statSync(files.config).mtimeMs,1000000);assert.equal(fs.readFileSync(files.config,"utf8"),content);
+});

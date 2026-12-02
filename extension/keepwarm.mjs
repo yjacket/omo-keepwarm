@@ -45,8 +45,9 @@ export function start(pi, deps = {}) {
     },
     prepare: async ctx => {
       liveCtx = ctx;
-      mkdirSync(home, {recursive:true});
-      try { writeFileSync(join(home,"config.json"), JSON.stringify({v:1, mode:DEFAULTS.mode}) + "\n", {flag:"wx"}); }
+      // mkdir reports creation to exactly one starter. A pre-existing directory with no config is off.
+      const created = mkdirSync(home, {recursive:true});
+      try { if (created !== undefined) writeFileSync(join(home,"config.json"), JSON.stringify({v:1, mode:DEFAULTS.mode}) + "\n", {flag:"wx"}); }
       catch (e) { if (e.code !== "EEXIST") throw e; }
       if (!deps.piAi) {
         hostReady ??= loadHostDeps().then(h => { Object.assign(piAi, h.piAi); convert = h.convertToLlm; });
