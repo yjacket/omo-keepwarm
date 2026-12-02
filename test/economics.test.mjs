@@ -20,8 +20,8 @@ test("calendar P&L prices actual pings (including open episodes), not shadow dec
  emit("episode_open",{lane:"claude-subscription",r:.1,contextTokens:1000,mode:"on",model:"m"});
  emit("ping",{ok:true,hit:false,usage:{cacheRead:0,input:12,output:3,cacheWrite:500}});
  emit("ping",{ok:false});emit("ping",{ok:false});
- const {today,week}=economics(home,end); assert.equal(today.spent,515); assert.equal(week.spent,618);
- assert.equal(today.saved,900);assert.equal(today.net,385);assert.equal(week.net,282);
+ const {today,week}=economics(home,end); assert.equal(today.spent,514); assert.equal(week.spent,619);
+ assert.equal(today.saved,900);assert.equal(today.net,386);assert.equal(week.net,281);
  assert.equal(today.failed,2);assert.equal(today.streak,2);assert.equal(today.unknownCost,2);
 });
 
@@ -29,4 +29,15 @@ test("observed expensive misses raise the auto cost threshold, with a sample flo
  assert.equal(learnedRatio(.08,{n:2,spent:1000,prefix:1000}),.08);
  assert.equal(learnedRatio(.08,{n:5,spent:400,prefix:1000}),.4);
  assert.equal(learnedRatio(.08,{n:5,spent:1000,prefix:1000}),1);
+});
+
+test("Codex output weights also feed learning; cancellations neither extend nor break the failure streak", t => {
+ const home=mkdtempSync(join(tmpdir(),"pnl-")); t.after(()=>rmSync(home,{recursive:true,force:true}));
+ const now=Date.now(), rec=createRecorder({home,sessionId:"s",now:()=>now});
+ const emit=(type,fields)=>rec.write(type,{episode:"s:1",...fields});
+ emit("episode_open",{lane:"codex-subscription",r:.1,contextTokens:1000,mode:"on"});
+ for(let i=0;i<3;i++) emit("ping",{ok:true,usage:{input:8,output:10,cacheWrite:2,cacheRead:100}});
+ emit("ping",{ok:false,error:{kind:"provider_error"}});emit("ping",{ok:false,stale:true,error:{kind:"aborted"}});
+ const {today,week,lanes}=economics(home,now);assert.equal(today.failed,1);assert.equal(week.streak,1);
+ assert.equal(today.spent,300);assert.equal(learnedRatio(.08,lanes["codex-subscription"]),.1);
 });

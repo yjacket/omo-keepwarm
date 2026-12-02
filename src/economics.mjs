@@ -1,8 +1,9 @@
-// Estimates use one common unit: cold-input token equivalents. Shadow activity never earns savings.
+// Estimates use one common unit: cache-write token equivalents. Shadow activity never earns savings.
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { layout, localMonth } from "./paths.mjs";
 import { readJsonLines } from "./fsx.mjs";
+import { tokenWeights } from "./pricing.mjs";
 import { isHit } from "./warm.mjs";
 
 const amount = x => Number.isFinite(x) && x > 0 ? x : 0;
@@ -32,11 +33,15 @@ export function economics(home, now = Date.now()) {
         const totals = t >= weekStart ? (t >= dayStart ? [today, week] : [week]) : [];
         const r = open.r;
         if (row.type === "ping") {
-          if (t >= weekStart) attempts.push({ t, ok: row.ok });
-          if (row.ok === false) for (const v of totals) v.failed++;
-          if (!row.usage || !(r > 0 && r < 1)) { for (const v of totals) v.unknownCost++; continue; }
+          if (row.error?.kind !== "aborted") {
+            if (t >= weekStart) attempts.push({ t, ok: row.ok });
+            if (row.ok === false) for (const v of totals) v.failed++;
+          }
+          // Old records lack model prices: use the documented default for that lane.
+          const weights = open.priceWeights ?? tokenWeights({ id: open.lane });
+          if (!weights || !row.usage || !(r > 0 && r < 1)) { for (const v of totals) v.unknownCost++; continue; }
           const u = row.usage;
-          const cost = amount(u.input) + amount(u.output) + amount(u.cacheWrite) + amount(u.cacheRead) * r;
+          const cost = amount(u.input) * weights.input + amount(u.output) * weights.output + amount(u.cacheWrite) + amount(u.cacheRead) * r;
           for (const v of totals) v.spent += cost;
           if (!row.stale && row.ok === true) {
             state.refreshed = true;

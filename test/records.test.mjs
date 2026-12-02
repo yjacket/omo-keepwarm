@@ -13,7 +13,7 @@ const EXPECTED = {
   session: ["reason", "mode", "sessionKind", "uiMode", "keepwarmVersion", "cwd", "restored"],
   episode_open: [
     "episode", "awayStartMs", "openedBy", "lane", "provider", "api", "model", "thinking",
-    "contextTokens", "habit", "r", "expiry", "maxPings", "mode", "warmPath", "verified", "limitHoldUntilMs",
+    "contextTokens", "habit", "r", "priceWeights", "expiry", "maxPings", "mode", "warmPath", "verified", "limitHoldUntilMs",
   ],
   segment_open: [
     "episode", "segment", "reason", "anchorMs", "lane", "model", "eligible", "disabledReason", "disabledDetail", "otherWakeSources",

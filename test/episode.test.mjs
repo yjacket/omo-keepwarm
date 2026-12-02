@@ -963,8 +963,13 @@ test("40 input during a ping aborts it; the late result is recorded stale and no
   await h.input();
   assert.equal(h.piAi.calls[0].options.signal.aborted, true);
   assert.equal(h.records("episode_close")[0].kind, "human_return");
-  h.piAi.pending[0].resolve();
+  h.piAi.pending[0].reject(Object.assign(new Error("user returned"), { name: "AbortError" }));
   await h.drain();
+  const detail = computeGlobal(h.home, h.clock.now()).detail;
+  assert.equal(detail.today.pings, 1);
+  assert.equal(detail.today.failedPings, 0);
+  assert.equal(detail.errorsToday, 0);
+  assert.equal(detail.failureStreak, 0);
   const [ping] = h.records("ping");
   assert.equal(ping.stale, true);
   assert.equal(h.clock.pendingCount(), 0);
@@ -1576,7 +1581,7 @@ test("63 codex subscription on: the last real body goes to the Codex pinger ever
 
 // ---- keepalive park-wait (setLimitHold) ---------------------------------
 
-test("64 limit hold: a park never extends the economical away horizon", async () => {
+test("64 limit hold: no pings when the capped cache expires before reset", async () => {
   const codex = fakePinger({ input: 200, output: 5, cacheRead: 11_776, cacheWrite: 0 });
   const h = setup({ model: models.openaiCodex, config: { mode: "on" }, warmer: { codex } });
   await h.start();
@@ -1584,16 +1589,12 @@ test("64 limit hold: a park never extends the economical away horizon", async ()
   await h.humanTurn({ payload: { model: "gpt-5-codex", prompt_cache_key: "sess-1", store: false, input: [] } });
   const [open] = h.records("episode_open");
   assert.equal(open.expiry.effectiveMin, 60, "the habit alone would stop at 1h");
-  assert.equal(open.limitHoldUntilMs, h.at(120));
+  assert.equal(h.snap().limitHold.verdict.why, "horizon_short_of_reset");
   for (let m = 15; m <= 120; m += 15) {
     await h.to(m);
     await h.drain();
   }
-  const expected = [];
-  for (let m = 15; m < 60; m += 15) expected.push(["warm", m]);
-  expected.push(["expire", 60]);
-  assert.deepEqual(h.ticks(), expected);
-  assert.equal(codex.calls.length, 3);
+  assert.equal(codex.calls.length, 0);
 });
 
 test("65 limit hold without warming stops an armed segment and pings nothing", async () => {
@@ -1631,15 +1632,20 @@ test("66 limit hold arriving after expiry does not revive the expired budget", a
 });
 
 test("67 holdVerdict compares the pings before the reset with the rewrite they avoid", () => {
-  const claude = { id: "claude-subscription", intervalSec: 3300, r: 0.025 };
-  const codex = { id: "codex-subscription", intervalSec: 900, r: 0.08 };
+  const claude = { id: "claude-subscription", intervalSec: 3300, ttlSec: 3600, r: 0.025 };
+  const codex = { id: "codex-subscription", intervalSec: 900, ttlSec: 1500, r: 0.08 };
   const now = 0;
   // Claude, 4h wait, 50K context: 4 pings x (1250 + 100) = 5400 < 48750
   assert.deepEqual(holdVerdict({ lane: claude, tokens: 50_000, anchorMs: 0, nowMs: now, untilMs: 240 * MIN }),
     { warm: true, why: "worth_it", pings: 4, tokens: 50_000, cost: 5400, saved: 48750 });
-  // Codex, 2h wait: 8 pings x (0.08C + 600) against 0.92C pays only above ~17K tokens
-  assert.equal(holdVerdict({ lane: codex, tokens: 16_000, anchorMs: 0, nowMs: now, untilMs: 120 * MIN }).why, "not_worth_it");
+  // Codex, 2h wait: 7 pings before reset x (0.08C + 600) against 0.92C pays above ~12K tokens
+  assert.equal(holdVerdict({ lane: codex, tokens: 11_000, anchorMs: 0, nowMs: now, untilMs: 120 * MIN }).why, "not_worth_it");
   assert.equal(holdVerdict({ lane: codex, tokens: 18_000, anchorMs: 0, nowMs: now, untilMs: 120 * MIN }).why, "worth_it");
+  // Last ping at 45 (exclusive 60-min cap) lives 25 minutes: it covers minute 69, not minute 70.
+  for (const [reset, warm] of [[69, true], [70, false]]) {
+    const v = holdVerdict({lane:codex,tokens:50_000,anchorMs:0,nowMs:0,untilMs:reset*MIN,horizonMs:60*MIN});
+    assert.equal(v.warm, warm);assert.equal(v.pings, warm ? 3 : 0);
+  }
   // The reset comes before the first ping: the cache outlives the wait
   assert.equal(holdVerdict({ lane: claude, tokens: 50_000, anchorMs: 0, nowMs: now, untilMs: 40 * MIN }).why, "cache_outlives_wait");
   assert.equal(holdVerdict({ lane: claude, tokens: null, anchorMs: 0, nowMs: now, untilMs: 240 * MIN }).why, "context_unknown");
@@ -1648,7 +1654,7 @@ test("67 holdVerdict compares the pings before the reset with the rewrite they a
 
 test("68 limit hold that does not pay (small context, long Codex wait) warms nothing", async () => {
   const codex = fakePinger({ input: 200, output: 5, cacheRead: 11_776, cacheWrite: 0 });
-  const h = setup({ model: models.openaiCodex, config: { mode: "on", lanes: { "codex-subscription": { minContextTokens: 1000 } } }, warmer: { codex } });
+  const h = setup({ model: models.openaiCodex, config: { mode: "on", expiry: { "codex-subscription": 120 }, lanes: { "codex-subscription": { minContextTokens: 1000 } } }, warmer: { codex } });
   await h.start();
   h.controller.setLimitHold({ untilMs: h.at(120), warm: true });
   const small = { input: 300, output: 5, cacheRead: 9_000, cacheWrite: 0 };

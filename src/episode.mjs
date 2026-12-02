@@ -15,6 +15,7 @@
 import { readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { pingOverhead, tokenWeights } from "./pricing.mjs";
 import { learnedRatio } from "./economics.mjs";
 import { GUARD_MS, habitValid, hazard, maxPings, resolveExpiry } from "./policy.mjs";
 import { classifyLane } from "./lanes.mjs";
@@ -109,23 +110,22 @@ function isWakeSourceState(data) {
 // restore-failure trace (both read this session's record files). onError receives errors from
 // timer-driven work; without it such errors surface as unhandled rejections. onQuiet() is called when
 // the config gate stops the controller (config file gone or mode off): the extension stops its heartbeat.
-// Per-ping cost that does not grow with the context (the ping's own message and reply, the uncached tail), in tokens
-// priced like a cache write. Measured 2026-10-16: Claude ~100 (4 input, 4 output, a few dozen written); Codex ~600
-// (about 200 uncached input plus ~46 output at 8x the input price).
-export const PING_OVERHEAD_TOKENS = { "claude-subscription": 100, "codex-subscription": 600 };
-const DEFAULT_PING_OVERHEAD_TOKENS = 300;
-
 // A usage-limit park returns at a known time, so warming until then is a plain cost comparison with the context
 // size in it: the pings before the reset (each a cache read plus a fixed overhead) against the cache rewrite the
 // first turn after the reset would otherwise pay. Units are cache-write tokens.
-export function holdVerdict({ lane, tokens, anchorMs, nowMs, untilMs }) {
+export function holdVerdict({ lane, tokens, anchorMs, nowMs, untilMs, horizonMs = untilMs }) {
   if (!Number.isFinite(untilMs) || untilMs <= nowMs) return { warm: false, why: "no_reset", pings: 0, tokens };
   if (tokens === null || !(tokens > 0)) return { warm: false, why: "context_unknown", pings: 0, tokens };
   const start = Number.isFinite(anchorMs) ? anchorMs : nowMs;
-  // Pings fire every interval from the last request; none before the reset means the cache outlives the wait.
-  const pings = Math.max(0, Math.floor((untilMs - start) / (lane.intervalSec * 1000)));
-  if (pings === 0) return { warm: false, why: "cache_outlives_wait", pings, tokens };
-  const cost = pings * (lane.r * tokens + (PING_OVERHEAD_TOKENS[lane.id] ?? DEFAULT_PING_OVERHEAD_TOKENS));
+  const ttl = lane.ttlSec * 1000, interval = lane.intervalSec * 1000;
+  if (untilMs < start + ttl) return { warm: false, why: "cache_outlives_wait", pings: 0, tokens };
+  // runTick expires before sending at the horizon (including a tick exactly at reset).
+  const end = Math.min(horizonMs, untilMs);
+  const pings = Math.max(0, Math.ceil((end - start) / interval) - 1);
+  if (!pings || start + pings * interval + ttl <= untilMs) {
+    return { warm: false, why: "horizon_short_of_reset", pings: 0, tokens };
+  }
+  const cost = pings * (lane.r * tokens + pingOverhead(lane.id));
   const saved = (1 - lane.r) * tokens;
   return { warm: cost < saved, why: cost < saved ? "worth_it" : "not_worth_it", pings, tokens, cost: Math.round(cost), saved: Math.round(saved) };
 }
@@ -175,7 +175,7 @@ export function createController({ pi, deps }) {
   // Set by keepalive while a goal waits on a monitor or child work: { sinceMs, verdict: { warm, reason } }.
   // While the verdict is warm the session keeps its cache warm past the habit expiry, up to maxHoldMinutes.
   let goalWait = null;
-  let lastStopReason = null; // why warming last stopped in this segment (for the /keepalive screen)
+  let lastStopReason = null; // why warming last stopped in this segment (for the /keepwarm screen)
   const wake = new Map();
   let wakeKnown = false;
 
@@ -417,7 +417,7 @@ export function createController({ pi, deps }) {
     const pricedLane = { ...lane, r: learnedRatio(lane.r, sample) };
     const expiry = resolveExpiry({ lane: pricedLane, habit, setting: expirySettingFor(cfg.expiry, lane) });
     if (deps.readPark) setLimitHold(deps.readPark(sessionId));
-    judgeHold(lane, ctx);
+    judgeHold(lane, ctx, expiry?.effectiveMin ?? 0, awayStartMs);
     judgeGoalWait(lane, ctx);
     const E = goalWaitExpiry(holdExpiry(expiry ? expiry.effectiveMin : 0, awayStartMs), awayStartMs);
     const ivMin = lane.intervalSec / 60;
@@ -460,6 +460,7 @@ export function createController({ pi, deps }) {
       contextTokens: contextTokens(ctx),
       habit,
       r: lane.r,
+      priceWeights: tokenWeights(lane, model?.cost),
       expiry,
       maxPings: ep.maxPings,
       mode: cfg.mode,
@@ -477,14 +478,15 @@ export function createController({ pi, deps }) {
   }
 
   // Re-judged with the current lane, context and refresh anchor whenever a hold arrives or an episode opens.
-  function judgeHold(lane, ctx) {
+  function judgeHold(lane, ctx, E = ep?.expiry?.effectiveMin ?? 0, awayStartMs = ep?.awayStartMs ?? now()) {
     if (limitHold?.warm !== true || !lane) return;
-    limitHold.verdict = holdVerdict({ lane, tokens: contextTokens(ctx), anchorMs, nowMs: now(), untilMs: limitHold.untilMs });
+    limitHold.verdict = holdVerdict({ lane, tokens: contextTokens(ctx), anchorMs, nowMs: now(), untilMs: limitHold.untilMs,
+      horizonMs: awayStartMs + holdExpiry(E, awayStartMs) * 60000 });
   }
 
-  // A park that pays for warming warms until the reset, past the habit's expiry.
+  // The verdict and scheduler use the same exclusive deadline.
   function holdExpiry(E, awayStartMs) {
-    if (!holdWarms()) return E;
+    if (!limitHold) return E;
     return Math.max(0, Math.min(E, config.habit().t90Min, (limitHold.untilMs - awayStartMs) / 60000));
   }
 
@@ -515,7 +517,7 @@ export function createController({ pi, deps }) {
     if (!warmer.available(lane.warmPath)) return { warm: false, reason: "no_warm_path" };
     const tokens = contextTokens(ctx);
     if (tokens === null || !(tokens > 0)) return { warm: false, reason: "context_unknown" };
-    const overhead = PING_OVERHEAD_TOKENS[lane.id] ?? DEFAULT_PING_OVERHEAD_TOKENS;
+    const overhead = pingOverhead(lane.id);
     if (lane.r * tokens + overhead >= (1 - lane.r) * tokens) return { warm: false, reason: "not_worth_it" };
     if (now() >= goalWaitEndMs()) return { warm: false, reason: "max_hold" };
     return { warm: true, reason: null };
@@ -927,7 +929,7 @@ export function createController({ pi, deps }) {
       error: res.ok ? null : res.error,
       stale: !current || aborted,
     });
-    ledger.recordDay({ pings: 1, failedPings: res.ok ? 0 : 1 });
+    ledger.recordDay({ pings: 1, failedPings: aborted ? undefined : res.ok ? 0 : 1 });
     if (res.ok) {
       ledger.recordSpend({ session: sessionId, episode: epId, usd: res.costUsd, virtual: false });
       if (ep?.id === epId) ep.costUsd += res.costUsd;
